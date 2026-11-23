@@ -10,12 +10,10 @@ WorkingDirectory=/home/zubekanov/Repositories/How-To-Train-Your-Fish
 Environment=PYTHONUNBUFFERED=1
 # Sibling of the trainer: never locks or writes the training files, so it can
 # restart freely and keeps serving across trainer restarts / relay handoffs.
-# --allow-actions mounts the dashboard's stop/start/eval buttons (POST-only,
-# state-validated; systemctl via `sudo -n`, so the zubekanov NOPASSWD rule the
-# relay already uses must cover systemctl). Drop the flag for strictly read-only.
+# Read-only: without --allow-actions the dashboard's stop/start/eval buttons
+# are not mounted and a POST to an action answers "actions disabled".
 ExecStart=/home/zubekanov/Repositories/Website_Dev/.venv/bin/python -m fishrl.serve \
-  --ckpt-dir /home/zubekanov/Repositories/How-To-Train-Your-Fish/checkpoints --port 8765 \
-  --allow-actions
+  --ckpt-dir /home/zubekanov/Repositories/How-To-Train-Your-Fish/checkpoints --port 8765
 Restart=always
 RestartSec=5
 

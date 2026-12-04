@@ -12,9 +12,11 @@ import torch
 
 from fishrl.env.aec_env import FishAEC
 from fishrl.models import device_of
+from fishrl.models.backbone import token_lengths
 from fishrl.obs.encoder import CRITIC_TURN
 from fishrl.spaces import action_space as A
 from fishrl.train.collector import actor_act_fn, collect_games
+from fishrl.train.config import Config
 
 # Per-turn calibration buckets (telemetry): (label, lo, hi) inclusive turn ranges.
 TURN_BUCKETS = (("t1_10", 1, 10), ("t11_20", 11, 20), ("t21_30", 21, 30), ("t31p", 31, 999))
@@ -26,7 +28,8 @@ def collect_eval_batch(models, n_games=8, seed=10_000, max_decisions=2000,
     env = FishAEC(max_decisions=max_decisions, text_change_mode=text_change_mode)
     buf = collect_games(env, actor_act_fn(models.actor), n_games, seed,
                         critic=models.critic, max_decisions=max_decisions)
-    return buf.compute(0.997, 0.95)
+    cfg = Config()
+    return buf.compute(cfg.gamma, cfg.lam)
 
 
 def critic_metrics(batch) -> dict:
@@ -139,11 +142,14 @@ def act_from_actor(actor, obs, greedy: bool = False) -> int:
     """Sample (default) or greedily pick a legal action. Sampling is the right
     default: greedy argmax of a high-entropy masked policy is degenerate (it
     deterministically repeats one action -- usually a no-op pass -- and loses)."""
+    legal = np.flatnonzero(obs["action_mask"])
+    if len(legal) == 1:                                  # forced: no forward
+        return int(legal[0])
     dev = device_of(actor)
     x = torch.as_tensor(obs["observation"], dtype=torch.float32).unsqueeze(0).to(dev)
     m = torch.as_tensor(obs["action_mask"], dtype=torch.float32).unsqueeze(0).to(dev)
     with torch.no_grad():
-        logp = actor.log_probs(x, m)[0]
+        logp = actor.log_probs(x, m, max(1, int(token_lengths(x)[0])))[0]
     if greedy:
         return int(torch.argmax(logp))
     return int(torch.multinomial(logp.exp(), 1))

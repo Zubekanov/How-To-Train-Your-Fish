@@ -1127,15 +1127,24 @@ and a coin flip in the mirror, and a scenario's terminator changes what winning
 means. The actor's globals carry the bookkeeper belief and unseen-pool counts, and
 the compound-builder progress (critic rows no longer carry that always-zero column).
 
-**Interchangeable choices are offered once** (`spaces/masking.py`,
-`_dedupe_equivalent`): at priority and while paying, only the lowest slot of each
-class of identical cards is legal per action (same name, effective text and
-text-change history, tapped/summoning-sick/phased state; a hand card also keys on
-who knows its identity, since casting the copy the opponent has seen reveals less).
-Two untapped Islands are one payment choice, not two: before this, payment steps
-offered 4.3 legal options on average but 2.3 distinct ones, the entropy bonus
-rewarded spreading probability over identical lands, and their advantages were
-noise.
+**Interchangeable choices are offered once** (keys in `spaces/candidates.py`,
+applied by `spaces/masking.py` and `spaces/compound.py`): only the first slot of
+each class of identical cards is legal per action (same name, effective text and
+text-change history, stats, damage, counters, tapped/summoning-sick/phased state; a
+hand card also keys on whether its owner's opponent knows it, a bit its token
+carries as `opp_knows`, since playing the seen copy reveals less). This holds at
+priority, while paying, for single picks (Mystical Tutor's hidden library cards per
+name, graveyard and put-from-hand picks) and for compound picks (discard, put back,
+bottom, scry, reorder, Fact or Fiction split, attackers, blockers). Two untapped
+Islands are one payment choice, not two: before this, payment steps offered 4.3
+legal options on average but 2.3 distinct ones, the entropy bonus rewarded spreading
+probability over identical lands, and their advantages were noise. Mystical Tutor
+was worse: all copies of a name share one candidate token, so eight Memory Lapses
+took eight times the probability of a single Day's Undoing at equal logits.
+
+Per-name count globals (`belief`, `unseen`, `lib_counts`) are divided by
+`COUNT_SCALE` = 10, and the [CLS] projection ends in a LayerNorm, so neither enters
+the network an order of magnitude above the other inputs.
 
 Storage is fp16 (index-map integers are exact). The layout is a pure function of
 `obs/encoder.py` (no process-wide switches); `LAYOUT_ID`, a hash of every field and

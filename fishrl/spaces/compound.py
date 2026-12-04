@@ -20,7 +20,7 @@ import numpy as np
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.state import PendingDecision
 from fishrl.spaces import action_space as A
-from fishrl.spaces.candidates import COMPOUND_TYPES as _COMPOUND_TYPES, compound_lists
+from fishrl.spaces.candidates import COMPOUND_TYPES as _COMPOUND_TYPES, compound_keys, compound_lists
 
 COMPOUND_TYPES = set(_COMPOUND_TYPES)
 
@@ -39,7 +39,11 @@ class CompoundBuilder:
             raise ValueError(f"not a compound decision: {ptype}")
         # The working item lists come from the shared candidate contract
         # (spaces/candidates.py) -- the encoder's pointer block reads the same lists.
-        self.items, b_items = compound_lists(g, PendingDecision(ptype, player, ctx))
+        pend = PendingDecision(ptype, player, ctx)
+        self.items, b_items = compound_lists(g, pend)
+        # interchangeable items (two Islands to discard, two revealed copies to
+        # split): only the first still-open one of each class is offered
+        self.keys = compound_keys(g, pend, self.items)
         if ptype == "declare_blockers":
             self.attackers = b_items
 
@@ -95,7 +99,25 @@ class CompoundBuilder:
                 if self.items[i] not in self.assigned:
                     m[A.aid("PICK_A", i)] = 1   # pile 1
                     m[A.aid("PICK_B", i)] = 1   # pile 2
+        if self.keys is not None:
+            self._dedupe(m, n, both=t in ("scry", "fof_split"))
         return m
+
+    def _dedupe(self, m, n: int, both: bool) -> None:
+        """Keep PICK_A (and PICK_B when it addresses the same item) on the first open
+        item of each interchangeable class. Blockers' PICK_B selects an attacker, a
+        forward-only focus, so it is left alone."""
+        seen = set()
+        for i in range(n):
+            a = A.aid("PICK_A", i)
+            if not m[a]:
+                continue
+            k = self.keys[i]
+            if k in seen:
+                m[a] = 0
+                if both:
+                    m[A.aid("PICK_B", i)] = 0
+            seen.add(k)
 
     def _mirror(self, g, *, a=None, b=None, last=None, focus=None, blocks=None) -> None:
         """Mirror the in-progress arrangement into the pending context so the

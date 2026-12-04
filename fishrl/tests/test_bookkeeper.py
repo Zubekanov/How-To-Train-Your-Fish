@@ -14,7 +14,7 @@ import numpy as np
 from fishrl.env.aec_env import FishAEC
 from fishrl.obs import vocab as V
 from fishrl.obs.belief import bookkeeper, library_counts, opponent_hand_counts
-from fishrl.obs.encoder import (ACTOR_GLOBALS, CRITIC_GLOBALS, TOKENS_DIM, encode_critic,
+from fishrl.obs.encoder import (COUNT_SCALE, ACTOR_GLOBALS, CRITIC_GLOBALS, TOKENS_DIM, encode_critic,
                                 encode_observation)
 
 
@@ -146,10 +146,10 @@ def test_actor_globals_carry_the_bookkeeper_and_critic_the_library():
         bk, rem = bookkeeper(g, viewer)
         b0 = TOKENS_DIM + ACTOR_GLOBALS["belief"][0]
         u0 = TOKENS_DIM + ACTOR_GLOBALS["unseen"][0]
-        np.testing.assert_allclose(obs[b0:b0 + V.N_NAMES], bk, atol=1e-6)
-        np.testing.assert_allclose(obs[u0:u0 + V.N_NAMES], rem, atol=1e-6)
+        np.testing.assert_allclose(obs[b0:b0 + V.N_NAMES] * COUNT_SCALE, bk, atol=1e-5)
+        np.testing.assert_allclose(obs[u0:u0 + V.N_NAMES] * COUNT_SCALE, rem, atol=1e-5)
     crit = encode_critic(g)
     l0 = TOKENS_DIM + CRITIC_GLOBALS["lib_counts"][0]
     lib = library_counts(g)
-    np.testing.assert_array_equal(crit[l0:l0 + V.N_NAMES], lib)
+    np.testing.assert_allclose(crit[l0:l0 + V.N_NAMES] * COUNT_SCALE, lib, atol=1e-5)
     assert lib.sum() == len(g.library)

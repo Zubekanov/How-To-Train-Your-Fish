@@ -279,8 +279,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # the post-update number read .03).
     last_pre_est: dict = {}
     # PFSP opponent league: scripted anchors + a ring of frozen past selves, appended
-    # at each report. In-memory only (never serialized), so resume refills it over the
-    # first few reports. Unused when cfg.pool_frac <= 0.
+    # at each report; checkpointed with the run (league.state_dict). Unused when
+    # cfg.pool_frac <= 0.
     league = PFSPLeague.from_config(cfg)
     # Scenario curriculum (scenarios_in_pool): scenarios are MEMBERS of the main
     # league, competing with the anchors/past-selves for the pool_frac budget by PFSP
@@ -735,7 +735,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # as dealloc/GC at the take() seam). Nothing here is cyclic: collect rarely, and
     # freeze the long-lived model/league graph out of the traversals entirely.
     gc.set_threshold(200_000, 50, 50)
-    gc.freeze()
     stream = pipeline and bool(cfg.collect_stream)
     if stream:
         log(f"[pcollect] STREAMED collection: one task per game, {cfg.stream_depth} "
@@ -779,6 +778,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             log(f"[warmup] {w}")
             frozen = _snapshot(m)
             win_start_elapsed = total_elapsed()         # the window opens after warmup
+        gc.freeze()                    # models, frozen copy and league are all built now
 
         def _pspecs(done_it: int) -> tuple:
             """Game specs + bookkeeping metas for iteration `done_it`: mirror

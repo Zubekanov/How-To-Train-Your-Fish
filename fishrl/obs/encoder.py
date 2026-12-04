@@ -73,7 +73,7 @@ CARD_FIELDS, CARD_F = _layout([
     ("txt_perm", 1), ("txt_eot", 1), ("stats", 4),
     ("tapped", 1), ("entered", 1), ("mine", 1), ("phased", 1), ("known", 1),
     # written per token
-    ("zone", N_ZONES),
+    ("zone", N_ZONES), ("opp_knows", 1),
     ("attacking", 1), ("blocking", 1), ("atk_id", L_COMBAT), ("blocks", L_COMBAT),
     ("focus", 1),
     ("stk_kind", len(STACK_KINDS)), ("stk_mode", len(MODE_VOCAB)), ("stk_id", L_STACK),
@@ -116,13 +116,16 @@ CRITIC_DIM = TOKENS_DIM + CRITIC_G
 # (the layout is a pure function of this module: no process-wide switches).
 def _layout_id() -> str:
     import hashlib
-    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD,
+    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD, "counts/10",
                  V.CARD_NAMES, V.STEPS, V.PENDING_TYPES, ZONES, MODE_VOCAB,
                  V.CONTROLLERS, V.SCENARIO_NAMES))
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
 
 
 LAYOUT_ID = _layout_id()
+# per-name card counts (belief, unseen, lib_counts) are divided by this, so the
+# largest (18 Islands) sits near the other globals' [0, 1] scale
+COUNT_SCALE = 10.0
 # absolute positions other modules read
 OBS_IN_PAY = TOKENS_DIM + ACTOR_GLOBALS["pay"][0] + 3       # 1.0 while paying a cost
 CRITIC_TURN = TOKENS_DIM + CRITIC_GLOBALS["turn"][0]         # turn_number / 40
@@ -423,6 +426,12 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
         pk.zone("opp_hand", vis, [obj[i] if i is not None else None for i in vis])
     else:
         pk.zone("opp_hand", op.hand, [obj[i] for i in op.hand])
+    # a hand card its owner's opponent has seen (the dedupe key's bit, hand_key)
+    for hand, other in ((me.hand, opp), (op.hand, viewer)):
+        for iid in hand:
+            r = pk.where.get(iid)
+            if r is not None and other in (obj[iid].known_by or ()):
+                rows[r, F["opp_knows"]] = 1.0
 
     lib_known: list = []
     if actor:
@@ -514,10 +523,11 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
     if actor:
         gl[layout["builder"][0]] = float(builder_progress)
         belief, remaining = bookkeeper(g, viewer)
-        gl[layout["belief"][0]:layout["belief"][0] + V.N_NAMES] = belief
-        gl[layout["unseen"][0]:layout["unseen"][0] + V.N_NAMES] = remaining
+        gl[layout["belief"][0]:layout["belief"][0] + V.N_NAMES] = belief / COUNT_SCALE
+        gl[layout["unseen"][0]:layout["unseen"][0] + V.N_NAMES] = remaining / COUNT_SCALE
     else:
-        gl[layout["lib_counts"][0]:layout["lib_counts"][0] + V.N_NAMES] = library_counts(g)
+        gl[layout["lib_counts"][0]:layout["lib_counts"][0] + V.N_NAMES] = (
+            library_counts(g) / COUNT_SCALE)
         for pid in ("p1", "p2"):
             gl[layout["ctl_" + pid][0] + V.CONTROLLER_INDEX[seat_controller(g, pid, ctl)]] = 1.0
         if scenario is not None:

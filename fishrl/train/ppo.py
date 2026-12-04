@@ -18,6 +18,7 @@ fp32 (masked_log_softmax casts before masking).
 from __future__ import annotations
 
 import contextlib
+import weakref
 
 import numpy as np
 import torch
@@ -50,7 +51,9 @@ def _autocast(cfg, dev):
     return contextlib.nullcontext()
 
 
-_COMPILED: dict = {}
+# module -> {name: compiled fn}; weak keys, so a new module at a freed module's
+# address never picks up the dead one's compiled closure (an id() key could)
+_COMPILED: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 def _fn(module, name: str, cfg):
@@ -58,16 +61,16 @@ def _fn(module, name: str, cfg):
     f = getattr(module, name)
     if not cfg.compile:
         return f
-    key = (id(module), name)
-    if key not in _COMPILED:
+    cache = _COMPILED.setdefault(module, {})
+    if name not in cache:
         # dynamic batch dim: minibatch sizes (and the consistency pairs riding
         # along) vary every iteration, and each token-bucket width compiles once.
         # Matmul shape padding guards on batch-size thresholds (129, 513), so a
         # size crossing one recompiled (~20 s); off.
         import torch._inductor.config as inductor_config
         inductor_config.shape_padding = False
-        _COMPILED[key] = torch.compile(f, dynamic=True)
-    return _COMPILED[key]
+        cache[name] = torch.compile(f, dynamic=True)
+    return cache[name]
 
 
 def _groups(lengths: np.ndarray, buckets: tuple, minibatch: int) -> list:
@@ -196,6 +199,10 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
                 pidx[torch.randperm(pidx.numel(), device=dev, generator=gen)], len(parts)))
                 if pidx.numel() else [pidx[:0]] * len(parts))
             mbs += [(w, mb, pc) for mb, pc in zip(parts, pch)]
+        # the penalty is a pair SUM over the mean pairs per minibatch, so each pair
+        # weighs the same whichever minibatch it rides in (a per-minibatch mean gave a
+        # lone pair in a small bucket the weight of a hundred)
+        pairs_per_mb = max(n_pairs / max(len(mbs), 1), 1.0)
         for j in order_rng.permutation(len(mbs)):
             w, mb, pc = mbs[j]
             k, b = pc.numel(), mb.numel()
@@ -212,7 +219,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
             consist = zero
             if k:
                 p = torch.sigmoid(logit[b:])
-                consist = ((p[:k] - p[k:]) ** 2).mean()
+                consist = ((p[:k] - p[k:]) ** 2).sum() / pairs_per_mb
                 loss = loss + consist_w * consist
             opt_critic.zero_grad(set_to_none=True)
             loss.backward()

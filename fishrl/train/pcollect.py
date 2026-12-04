@@ -164,7 +164,7 @@ def _collect_one_with(spec: dict, actor):
                      text_change_mode=lite["text_change_mode"])
 
 
-_WRING = {"shm": None, "ver": -1}
+_WRING = {"shm": None, "name": None, "ver": -1}
 _WT = {"last_done": None}          # worker-side timing: when the previous task returned
 
 
@@ -174,8 +174,11 @@ def _ring_read(name: str, nbuf: int, cap: int, ver: int) -> bytes:
     so a buffer being overwritten underneath us is detected and re-read from the
     newest slot (a newer blob is always acceptable: served forwards are newer still)."""
     from multiprocessing import shared_memory
-    if _WRING["shm"] is None:
+    if _WRING["name"] != name:              # first read, or main reallocated a bigger ring
+        if _WRING["shm"] is not None:
+            _WRING["shm"].close()
         _WRING["shm"] = shared_memory.SharedMemory(name=name)   # main owns/unlinks it
+        _WRING["name"] = name
     buf = _WRING["shm"].buf
     hdr = np.ndarray((nbuf, 2), dtype=np.int64, buffer=buf)            # [ver, len] per slot
     base = nbuf * 16

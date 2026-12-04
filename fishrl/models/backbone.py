@@ -125,7 +125,8 @@ class Backbone(nn.Module):
         self.globals_dim = globals_dim
         self.d, self.heads = d, heads
         self.card = CardEncoder(d)
-        self.cls = nn.Linear(globals_dim, d)
+        # LayerNorm: [CLS] enters layer 0 at the card tokens' scale (CardEncoder ends in one)
+        self.cls = nn.Sequential(nn.Linear(globals_dim, d), nn.LayerNorm(d))
         self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
         self.rel = nn.Parameter(torch.zeros(layers, self.N_REL, heads))
         self.final_ln = nn.LayerNorm(d) if layers > 0 else nn.Identity()

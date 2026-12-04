@@ -21,6 +21,58 @@ COMPOUND_TYPES = ("scry", "reorder", "putback", "bottom", "discard",
                   "declare_attackers", "declare_blockers", "fof_split")
 
 
+def card_key(o) -> tuple:
+    """What makes two cards interchangeable as the object of an action: the same
+    effective text and text-change history (a change reverts differently), and the
+    same per-object state."""
+    cnt = o.counters
+    return (o.name, o.type_line, o.oracle_text, o.mana_cost, repr(o.text_changes),
+            o.power, o.toughness, o.damage_marked, sum(cnt.values()) if cnt else 0,
+            bool(o.tapped), bool(o.entered_this_turn), bool(o.phased_out))
+
+
+def hand_key(o, owner: str) -> tuple:
+    """card_key for a hand card, plus whether the owner's opponent knows its identity:
+    playing the copy the opponent has seen reveals less (the token carries the same
+    bit, so the policy can tell the two apart)."""
+    opp = "p2" if owner == "p1" else "p1"
+    return card_key(o) + (opp in (o.known_by or ()),)
+
+
+def single_keys(g, pend, items: list) -> list | None:
+    """Interchangeability keys for a single-pick list (None: every item distinct).
+
+    Searched library cards are hidden and interchangeable per name, except one the
+    picker already knows (it holds its own library token: taking it changes what the
+    picker knows of the library)."""
+    t = pend.type
+    obj = g.objects
+    if t == "search_library":
+        return [("known", iid) if pend.player in (obj[iid].known_by or ()) else card_key(obj[iid])
+                for iid in items]
+    if t == "choose_graveyard":
+        return [card_key(obj[iid]) for iid in items]
+    if t == "put_from_hand":
+        return [hand_key(obj[iid], pend.player) for iid in items]
+    return None
+
+
+def compound_keys(g, pend, items: list) -> list | None:
+    """Interchangeability keys for a compound decision's PICK_A list (None: distinct;
+    an item with no object stays distinct)."""
+    if g is None:
+        return None
+    obj = g.objects
+    if pend.type in ("putback", "bottom", "discard"):
+        key = lambda o: hand_key(o, pend.player)          # noqa: E731
+    elif pend.type in ("scry", "reorder", "fof_split", "declare_attackers",
+                       "declare_blockers"):
+        key = card_key
+    else:
+        return None
+    return [key(obj[iid]) if iid in obj else ("iid", iid) for iid in items]
+
+
 def _name_sorted(g, items: list) -> list:
     obj = g.objects
     order = sorted(range(len(items)),

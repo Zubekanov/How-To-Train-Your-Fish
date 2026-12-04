@@ -167,11 +167,12 @@ class Config:
     # (2026-08-21) peaked on the first pass, and the in-batch vs held-out Brier gap
     # (0.03-0.05 vs 0.21-0.23) is per-batch memorisation.
     critic_epochs: int = 1
-    # Temporal-consistency penalty on the critic: lam * mean (p(s) - p(s'))^2 over
+    # Temporal-consistency penalty on the critic: lam * (p(s) - p(s'))^2 per pair, over
     # pairs where s' is the same seat's next decision in the same game and turn, with
     # no opponent decision between, AND s was a mana-payment step (the information-
     # free tap/allocate chain inside one cost). Strategic choices (targets, piles,
     # orderings, combat) are deliberately excluded: their advantage IS V(s') - V(s).
+    # Summed and divided by the mean pairs per minibatch, so lam is per average pair.
     critic_consistency: float = 0.0
     minibatch: int = 1024
     # Token-length bucket widths for the PPO update (T_CARD is the implicit last).

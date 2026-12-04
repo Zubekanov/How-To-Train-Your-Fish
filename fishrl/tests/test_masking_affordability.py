@@ -233,3 +233,58 @@ def test_floating_mana_empties_on_step_advance():
     g.players["p1"].mana_pool = {"U": 2}
     E._advance_step(g)
     assert g.players["p1"].mana_pool == {}
+
+
+def _obj(g, name, type_line="Instant", pid="p1"):
+    iid = f"{name}#{len(g.objects)}"
+    g.objects[iid] = CardInstance(instance_id=iid, name=name, type_line=type_line,
+                                  controller=pid, owner=pid, entered_this_turn=False)
+    return iid
+
+
+def test_search_library_offers_one_slot_per_hidden_name():
+    """Mystical Tutor over 3 Memory Lapse + 1 Day's Undoing: one slot per name, else
+    Memory Lapse gets 3x the probability of an equal logit. A copy the searcher already
+    knows is its own choice (it has its own library token)."""
+    g = _game()
+    ids = [_obj(g, "Memory Lapse") for _ in range(3)] + [_obj(g, "Day's Undoing")]
+    g.pending = PendingDecision(type="search_library", player="p1",
+                                context={"eligible": list(ids)})
+    items = M.single_list(g, g.pending)
+    m = M.atomic_mask(g, "p1")
+    offered = [items[k] for k in range(len(items)) if m[A.aid("PICK_SINGLE", k)]]
+    assert sorted(g.objects[i].name for i in offered) == ["Day's Undoing", "Memory Lapse"]
+    g.objects[ids[2]].known_by = ["p1"]
+    m = M.atomic_mask(g, "p1")
+    assert sum(int(m[A.aid("PICK_SINGLE", k)]) for k in range(len(items))) == 3
+
+
+def test_hand_dedupe_keys_on_opponent_knowledge_only():
+    """The viewer's own entry in known_by does not split two identical hand cards;
+    the opponent's does, and the token shows it."""
+    from fishrl.obs.encoder import CARD_F, F, T_CARD, encode_observation
+    g = _game()
+    g.active_player = "p1"
+    g.current_step = "main1"
+    g.pending = PendingDecision(type="priority", player="p1", context={})
+    ids = [_obj(g, "Island", "Basic Land - Island") for _ in range(3)]
+    g.players["p1"].hand.extend(ids)
+    g.objects[ids[1]].known_by = ["p1"]
+    g.objects[ids[2]].known_by = ["p1", "p2"]
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("PLAY_HAND", i)]) for i in range(3)] == [1, 0, 1]
+    rows = encode_observation(g, "p1")[:T_CARD * CARD_F].reshape(T_CARD, CARD_F)
+    assert rows[:3, F["opp_knows"]].tolist() == [0.0, 0.0, 1.0]
+
+
+def test_discard_offers_one_of_identical_hand_cards():
+    from fishrl.spaces.compound import CompoundBuilder
+    g = _game()
+    ids = [_obj(g, "Island", "Basic Land - Island") for _ in range(2)] + [_obj(g, "Ponder")]
+    g.players["p1"].hand.extend(ids)
+    b = CompoundBuilder(g, "p1", "discard", {"count": 2})
+    m = b.mask()
+    assert [int(m[A.aid("PICK_A", i)]) for i in range(3)] == [1, 0, 1]
+    b.order.append(ids[0])                       # first Island discarded
+    m = b.mask()
+    assert [int(m[A.aid("PICK_A", i)]) for i in range(3)] == [0, 1, 1]

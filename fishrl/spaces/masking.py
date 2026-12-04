@@ -33,7 +33,7 @@ from fishrl.forgetful_fish.state import (
     _is_land, current_view, land_mana_color,
 )
 from fishrl.spaces import action_space as A
-from fishrl.spaces.candidates import single_list
+from fishrl.spaces.candidates import card_key, hand_key, single_keys, single_list
 
 # ── memoized text-pure engine helpers ────────────────────────────────────────────
 # `land_mana_color` (regex over type_line/oracle_text) and `_is_land` (str.lower +
@@ -109,20 +109,15 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
         # cancelling would be a free, reversible abort of the cast.
         _single_pick_mask(single_list(g, pend), m, allow_none=False)
     elif t == "choose_graveyard":
-        _single_pick_mask(single_list(g, pend), m, allow_none=ctx.get("may", True))
+        items = single_list(g, pend)
+        _single_pick_mask(items, m, allow_none=ctx.get("may", True),
+                          keys=single_keys(g, pend, items))
     elif t in ("search_library", "put_from_hand"):
-        _single_pick_mask(single_list(g, pend), m, allow_none=True)
+        items = single_list(g, pend)
+        _single_pick_mask(items, m, allow_none=True, keys=single_keys(g, pend, items))
     elif t in ("name_card", "order_triggers"):
         _single_pick_mask(single_list(g, pend), m, allow_none=False)
     return m
-
-
-def _card_key(o) -> tuple:
-    """What makes two cards interchangeable as the object of an action: the same
-    effective text and text-change history (a change reverts differently), and the
-    same per-object state."""
-    return (o.name, o.type_line, o.oracle_text, o.mana_cost, repr(o.text_changes),
-            bool(o.tapped), bool(o.entered_this_turn), bool(o.phased_out))
 
 
 def _dedupe_equivalent(g, viewer: str, m) -> None:
@@ -131,14 +126,11 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     Two untapped Islands paying a cost, or two copies of Ponder in hand, are the same
     choice; offering both made the policy spread probability (and the entropy bonus
     reward) over a distinction that does not exist, and left their advantages to
-    noise. A hand card also keys on who knows its identity: casting the copy the
-    opponent has seen reveals less."""
+    noise. A hand card also keys on whether the opponent knows it (hand_key)."""
     me = g.players[viewer]
     obj = g.objects
-    hand = me.hand[:A.HAND]
-    hkeys = [_card_key(obj[iid]) + (frozenset(obj[iid].known_by or ()),) for iid in hand]
-    bf = me.battlefield[:A.BF]
-    bkeys = [_card_key(obj[iid]) for iid in bf]
+    hkeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
+    bkeys = [card_key(obj[iid]) for iid in me.battlefield[:A.BF]]
     for fam in ("PLAY_HAND", "PLAY_HAND_ALT", "CYCLE_HAND"):
         seen = set()
         for i, k in enumerate(hkeys):
@@ -164,8 +156,15 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
                 seen.add(k)
 
 
-def _single_pick_mask(items, m, *, allow_none: bool) -> None:
+def _single_pick_mask(items, m, *, allow_none: bool, keys=None) -> None:
+    """PICK_SINGLE over `items`; with `keys`, only the first of each interchangeable
+    class (several slots on one choice multiply its probability and fake entropy)."""
+    seen = set()
     for k in range(min(len(items), A.PICK_K)):
+        if keys is not None:
+            if keys[k] in seen:
+                continue
+            seen.add(keys[k])
         m[A.aid("PICK_SINGLE", k)] = 1
     if allow_none:
         m[A.aid("PICK_NONE")] = 1

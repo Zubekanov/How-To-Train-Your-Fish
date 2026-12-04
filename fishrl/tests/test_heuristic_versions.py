@@ -72,13 +72,12 @@ def test_league_includes_all_heuristics_and_pool_routes_them():
     cfg = Config()
     league = PFSPLeague.from_config(cfg)
     kinds = {m.kind for m in league.members()}
-    assert {"random", "attacker", "heuristic", "heuristic_1_1", "heuristic_1_2",
-            "heuristic_1_3"} <= kinds
+    assert {"random", "attacker", *E._HEURISTIC_PROFILES} <= kinds
     # engine-driven kinds must NOT go through collect_vs_opponent
     import pytest
     from fishrl.train.collector import collect_vs_opponent
     from fishrl.train.pfsp import LeagueMember
-    for kind in ("heuristic", "heuristic_1_1", "heuristic_1_2", "heuristic_1_3"):
+    for kind in E._HEURISTIC_PROFILES:
         with pytest.raises(ValueError):
             collect_vs_opponent(None, LeagueMember(name=kind, kind=kind), 1, 0)
 
@@ -96,7 +95,7 @@ def test_league_checkpoint_restore_matches_by_name_across_new_anchor():
     new.load_state_dict(state)
     by = {m.name: m for m in new.anchors}
     assert by["heuristic"].games == 1 and by["heuristic"].wr < 0.5
-    for fresh in ("heuristic_1_1", "heuristic_1_2", "heuristic_1_3"):
+    for fresh in VERSIONED:
         assert by[fresh].games == 0 and by[fresh].wr == 0.5
 
 

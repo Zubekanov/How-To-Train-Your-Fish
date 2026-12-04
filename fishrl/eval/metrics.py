@@ -247,14 +247,15 @@ def panel_winrates(models, frozen=None, n_games=30, max_decisions=2000,
     """Win-rates against the standard anchors in one call: frozen-self (optional),
     random, scripted attacker, and the engine heuristics. Fixed per-opponent eval
     seeds keep the numbers comparable across reports."""
+    from fishrl.eval.parallel_panel import (HEURISTIC_ANCHORS, SEED_ATTACKER, SEED_HEURISTIC,
+                                            SEED_RANDOM)
     kw = dict(n_games=n_games, max_decisions=max_decisions, text_change_mode=text_change_mode)
     out = {
-        "random": winrate_vs_random(models, seed=800_000, **kw),
-        "attacker": winrate_vs_attacker(models, seed=700_000, **kw),
-        "heuristic": winrate_vs_heuristic(models, seed=900_000, **kw),
-        "heuristic11": winrate_vs_heuristic(models, seed=950_000, profile="heuristic_1_1", **kw),
-        "heuristic12": winrate_vs_heuristic(models, seed=960_000, profile="heuristic_1_2", **kw),
-        "heuristic13": winrate_vs_heuristic(models, seed=970_000, profile="heuristic_1_3", **kw),
+        "random": winrate_vs_random(models, seed=SEED_RANDOM, **kw),
+        "attacker": winrate_vs_attacker(models, seed=SEED_ATTACKER, **kw),
+        **{anchor: winrate_vs_heuristic(models, seed=SEED_HEURISTIC[profile],
+                                        profile=profile, **kw)
+           for anchor, profile in HEURISTIC_ANCHORS.items()},
     }
     if frozen is not None:
         out["frozen"] = winrate_vs_frozen(models, frozen, seed=500_000, **kw)

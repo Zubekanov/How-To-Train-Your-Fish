@@ -31,13 +31,28 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from fishrl.forgetful_fish.engine import _HEURISTIC_PROFILES
+
 # Scripted anchors the league can include (the engine heuristics are driven
 # separately via the sandbox path, but are first-class league members here).
-# "heuristic" is v1.0 — the run's long-standing opponent/eval anchor;
-# "heuristic_1_1"/"heuristic_1_2" (frozen at their releases) and
-# "heuristic_1_3" (current testbench mainline) are pool opponents ONLY.
-SCRIPTED_KINDS = ("random", "attacker", "heuristic", "heuristic_1_1", "heuristic_1_2",
-                  "heuristic_1_3")
+# Every engine heuristic profile is one: "heuristic" is v1.0, the run's
+# long-standing opponent and the headline eval anchor; the versioned ones are
+# pool opponents and panel yardsticks. The training report, the eval panel, the
+# dashboard and the log parser all take their list of heuristics from here.
+HEURISTIC_KINDS = tuple(_HEURISTIC_PROFILES)
+SCRIPTED_KINDS = ("random", "attacker") + HEURISTIC_KINDS
+
+
+def stat_key(kind: str) -> str:
+    """The name a scripted anchor goes by in stats.json and the eval panel:
+    "heuristic_1_3_1" -> "heuristic131"; "attacker" and "random" are their own."""
+    return kind.replace("_", "")
+
+
+def log_token(kind: str) -> str:
+    """A versioned heuristic's count token on the [league] line:
+    "heuristic_1_3_1" -> "h131"."""
+    return "h" + stat_key(kind)[len("heuristic"):]
 
 
 @dataclass

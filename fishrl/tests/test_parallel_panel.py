@@ -12,7 +12,8 @@ import os
 import pytest
 
 from fishrl.eval.metrics import seat_diag_rates
-from fishrl.eval.parallel_panel import (BEST, BEST_META, REPLAY_SEED_STRIDE, _even_chunks,
+from fishrl.eval.parallel_panel import (BEST, BEST_META, HARVEST_ANCHORS, HEURISTIC_ANCHORS,
+                                        REPLAY_SEED_STRIDE, SEED_HEURISTIC, _even_chunks,
                                         _maybe_save_best,
                                         best_score, find_harvest, parallel_panel,
                                         plan_topup)
@@ -221,8 +222,7 @@ def test_maybe_save_best_reseeds_over_a_meta_without_game_counts(tmp_path):
     assert json.load(open(os.path.join(d, BEST_META)))["best_score"] == 0.04
 
 
-TARGETS = {"heuristic": 100, "heuristic11": 100, "heuristic12": 100,
-           "heuristic13": 100, "attacker": 50, "random": 30}
+TARGETS = {**{k: 100 for k in HEURISTIC_ANCHORS}, "attacker": 50, "random": 30}
 
 
 def test_plan_topup_adds_harvest_on_top_of_a_full_panel():
@@ -236,7 +236,7 @@ def test_plan_topup_adds_harvest_on_top_of_a_full_panel():
     assert p["random"] == (30, 30, 31)               # still topped up: pool starves it
     assert p["heuristic11"] == (100, 0, 0)           # nothing harvested -> full panel
     assert p["heuristic12"] == (100, 11, 126)        # over-target harvest is kept, not dropped
-    assert p["heuristic13"] == (100, 0, 0)           # new anchor, nothing harvested yet
+    assert p["heuristic14"] == (100, 0, 0)           # new anchor, nothing harvested yet
 
 
 def test_plan_topup_attacker_rounds_odd_target_up_to_even():
@@ -360,7 +360,7 @@ def test_a_panel_replays_the_stored_best_on_other_seeds(tmp_path):
 
 
 def test_replay_games_share_no_seed_with_the_panel():
-    from fishrl.eval.parallel_panel import HARVEST_ANCHORS, _submit_anchors
+    from fishrl.eval.parallel_panel import _submit_anchors
 
     class Recorder:
         def __init__(self):
@@ -374,6 +374,14 @@ def test_replay_games_share_no_seed_with_the_panel():
     _submit_anchors(panel, counts, 12)
     _submit_anchors(first, counts, 12, REPLAY_SEED_STRIDE)
     _submit_anchors(second, counts, 12, 2 * REPLAY_SEED_STRIDE)
-    assert len(panel.seeds) == len(first.seeds) == 600
+    assert len(panel.seeds) == len(first.seeds) == 100 * len(HARVEST_ANCHORS)
     assert not (panel.seeds & first.seeds or panel.seeds & second.seeds
                 or first.seeds & second.seeds)
+
+
+def test_every_engine_heuristic_is_a_panel_anchor_with_its_own_seeds():
+    from fishrl.forgetful_fish.engine import _HEURISTIC_PROFILES
+    assert set(HEURISTIC_ANCHORS.values()) == set(_HEURISTIC_PROFILES) == set(SEED_HEURISTIC)
+    assert {"heuristic131", "heuristic132", "heuristic14"} <= set(HARVEST_ANCHORS)
+    seeds = sorted(SEED_HEURISTIC.values())
+    assert all(b - a >= 10_000 for a, b in zip(seeds, seeds[1:]))

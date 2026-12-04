@@ -134,6 +134,32 @@ def test_parse_league_splits_four_heuristic_versions():
     assert parse_league([_LEAGUE_H12])[74100]["opp_heuristic13"] is None  # pre-v1.3 line
 
 
+# Dec 2026: the islandless v1.3.1 and v1.3.2 and the distilled v1.4 join the pool.
+_LEAGUE_H14 = (
+    "2026-12-06T15:00:00+11:00 [league it=9000] games=2000 trained=0.80 "
+    "(self=1200 past=400 heuristic=350 attacker=30 random=20) "
+    "h11=20 h12=30 h13=40 h131=90 h132=60 h14=80 | heuristic_1_4=0.02(80)")
+
+
+def test_parse_league_splits_every_heuristic_version():
+    s = parse_league([_LEAGUE_H14])[9000]
+    assert abs(s["opp_heuristic"] - 30 / 2000) < 1e-9     # merged 350 minus the six versions
+    assert abs(s["opp_heuristic13"] - 40 / 2000) < 1e-9
+    assert abs(s["opp_heuristic131"] - 90 / 2000) < 1e-9
+    assert abs(s["opp_heuristic132"] - 60 / 2000) < 1e-9
+    assert abs(s["opp_heuristic14"] - 80 / 2000) < 1e-9
+
+
+def test_parse_evals_reads_every_heuristic_version():
+    line = ("2026-12-06T15:00:00+11:00 [eval it=9000 @5.10h n=100 w=6 took=140.0s] "
+            "WR frozen@8800=0.520 random=0.990 attacker=0.900 heuristic=0.610 "
+            "heuristic11=0.500 heuristic12=0.400 heuristic13=0.300 heuristic131=0.120 "
+            "heuristic132=0.150 heuristic14=0.100")
+    (row,) = parse_evals([line])
+    assert row["heuristic13"] == 0.3 and row["heuristic131"] == 0.12
+    assert row["heuristic132"] == 0.15 and row["heuristic14"] == 0.1
+
+
 def test_parse_scenarios_both_formats():
     assert parse_scenarios([_SCENARIO_NEW]) == {12755: 304}
     assert parse_scenarios([_SCENARIO_OLD]) == {12755: 304}

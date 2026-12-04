@@ -282,25 +282,43 @@ Win-rates are tracked as an EMA over decided games (`wr_ema=0.1`, prior 0.5).
 | `random` | masked-uniform floor |
 | `attacker` | barely above random — *not* a skill test |
 | `heuristic` (v1.0) | **the eval anchor**, held fixed for run-long comparability |
-| `heuristic_1_1` | stronger testbench line — **pool only** |
-| `heuristic_1_2` | testbench line frozen at release, plays deckout — **pool only** |
-| `heuristic_1_3` | current testbench mainline (evaluator off; ~83% vs v1.0 in the testbench arena) — **pool only** |
+| `heuristic_1_1` | stronger testbench line — pool and panel yardstick |
+| `heuristic_1_2` | testbench line frozen at release, plays deckout — pool and panel yardstick |
+| `heuristic_1_3` | testbench mainline (evaluator off) — pool and panel yardstick, and the scripted seat of every scenario |
+| `heuristic_1_3_1` | islandless: never plays an Island, wins by decking — pool and panel yardstick |
+| `heuristic_1_3_2` | islandless unless opening an Island pays; v1.3 combat once both seats have one — pool and panel yardstick |
+| `heuristic_1_4` | v1.3 with decision trees distilled from v3's best.pt, and v1.3.1-style control against an islandless opponent — pool and panel yardstick |
 
-Three more engine profiles exist for duels and scenarios but are not pool anchors yet
-(`SCRIPTED_KINDS` and the training report's per-opponent counts do not list them):
-`heuristic_1_3_1` (islandless: never plays an Island, wins by decking), `heuristic_1_3_2`
-(islandless unless opening an Island pays; v1.3 combat once both seats have one) and
-`heuristic_1_4` (v1.3 with decision trees distilled from best.pt, and v1.3.1-style control
-against an islandless opponent). In paired duels over 10,000 games (`fishrl.eval.heuristic_duel`),
-each candidate's win rate:
+Every engine profile (`engine._HEURISTIC_PROFILES`) is a league anchor: `pfsp.HEURISTIC_KINDS`
+is that tuple, and the training report, the eval panel, the dashboard and the log parser take
+their list of heuristics from it (`pfsp.stat_key`: `heuristic_1_3_1` is `heuristic131` in
+stats.json and `h131` on the `[league]` line).
 
-| Candidate vs opponent | Candidate win rate |
-|---|---|
-| v1.3.1 vs v1.3 | 82.0% |
-| v1.3.2 vs v1.3 | 69.8% (50.8% with `--islands`) |
-| v1.4 vs v1.3 | 68.5% (67.7% with `--islands`) |
-| v1.4 vs v1.3.2 | 66.8% |
-| v1.4 vs v1.3.1 | 65.5% |
+Round-robin of the seven profiles, 10,000 games per pairing (5,000 seeds, each played in both
+seats; `fishrl.eval.heuristic_duel`). Win rate of the row against the column, in percent; the
+largest paired 95% margin is 0.9 points:
+
+| | v1.0 | v1.1 | v1.2 | v1.3 | v1.3.1 | v1.3.2 | v1.4 | mean |
+|---|---|---|---|---|---|---|---|---|
+| v1.0 | - | 32.7 | 21.1 | 15.0 | 3.0 | 6.3 | 7.8 | 14.3 |
+| v1.1 | 67.3 | - | 31.1 | 20.1 | 5.5 | 10.9 | 12.5 | 24.6 |
+| v1.2 | 78.9 | 68.9 | - | 32.4 | 11.5 | 20.4 | 22.4 | 39.1 |
+| v1.3 | 85.0 | 79.9 | 67.6 | - | 17.9 | 30.1 | 31.5 | 52.0 |
+| v1.3.1 | 97.0 | 94.5 | 88.5 | 82.0 | - | 38.6 | 34.5 | 72.5 |
+| v1.3.2 | 93.7 | 89.1 | 79.6 | 69.9 | 61.4 | - | 33.2 | 71.1 |
+| v1.4 | 92.2 | 87.5 | 77.6 | 68.5 | 65.5 | 66.8 | - | 76.4 |
+
+v1.4 beats every other profile; v1.3.1 does more damage to the older ones than v1.4 does but
+loses to it. With `--islands` (both seats start with an Island) v1.3.2 is level with v1.3
+(50.8%) and v1.4 keeps its edge (67.7%).
+
+A bot's own thinking is a small part of a game: 3 to 10 ms per game (v1.0 3.0, v1.1 5.4,
+v1.2 6.6, v1.3 8.5, v1.3.1 3.7, v1.3.2 9.5, v1.4 9.3) against 16 to 42 ms of engine time. In
+the collector the learner's network dominates (about 2.4 ms per learner decision on one CPU
+thread against any of them), so what a pool game costs is its length: the islandless bots
+do not attack and win on the library, and games against them run to about 45 turns against
+25 to 30 for the others. An untrained learner makes about 50 decisions a game against v1.0
+to v1.4, 85 against v1.3.2 and 154 against v1.3.1.
 
 The versioning discipline matters: **only v1.0 is ever the eval anchor**, so the headline
 vs-heuristic curve remains comparable across the entire run even as better opponents enter the
@@ -716,8 +734,9 @@ win-rates from a blocking panel.**
 | `forced_dec_frac` | fraction of steps with exactly 1 legal action — decision dilution |
 
 **Opponent mix** — `opp_trained` (= self+past), `opp_self`, `opp_past`, `opp_heuristic` (v1.0
-**only**), `opp_heuristic11`, `opp_heuristic12`, `opp_heuristic13`, `opp_attacker`, `opp_random`,
-`opp_scenario`.
+**only**), one share per versioned heuristic (`opp_heuristic11`, `opp_heuristic12`,
+`opp_heuristic13`, `opp_heuristic131`, `opp_heuristic132`, `opp_heuristic14`), `opp_attacker`,
+`opp_random`, `opp_scenario`.
 **Denominator = grand total (league + scenario games).**
 
 **Nested**
@@ -725,7 +744,7 @@ win-rates from a blocking panel.**
 - `scenario_mix` — `{name: share}`, same denominator.
 - `scenario_wr` — `{name: PFSP EMA}`. **Curriculum difficulty, not skill.**
 - `league_wr` — `{name: EMA}` for scripted anchors with games > 0. The only WR signal for
-  `heuristic_1_1`/`heuristic_1_2`/`heuristic_1_3` in the report row.
+  the versioned heuristics in the report row.
 - `wr_train` — `{anchor: [wins, games]}` — **the harvest** (§3.4). Window-scoped, reset each report.
 
 NaN/inf are sanitized to `null`.

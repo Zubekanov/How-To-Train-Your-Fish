@@ -95,13 +95,13 @@ class Config:
     # every "past self" is a near-clone; spacing the snapshots widens the population's
     # time horizon, letting PFSP hard-mode punish cycling (an old self that beats the
     # current policy gets upweighted until the regression is re-fixed).
-    # "heuristic" is v1.0 — the eval anchor and the run's long-standing opponent;
-    # "heuristic_1_1"/"heuristic_1_2" (frozen at their releases) and
-    # "heuristic_1_3" (current testbench mainline, evaluator off) are POOL
-    # opponents only (never the eval anchor, so the vs-heuristic baseline
-    # stays comparable).
+    # "heuristic" is v1.0 — the headline eval anchor and the run's long-standing
+    # opponent; the versioned profiles (v1.1 to v1.3 frozen at their releases, the
+    # islandless v1.3.1 and v1.3.2, and v1.4 with its distilled trees) never take
+    # that place, so the vs-heuristic baseline stays comparable.
     pfsp_anchors: tuple = ("random", "attacker", "heuristic", "heuristic_1_1",
-                           "heuristic_1_2", "heuristic_1_3")
+                           "heuristic_1_2", "heuristic_1_3", "heuristic_1_3_1",
+                           "heuristic_1_3_2", "heuristic_1_4")
     league_size: int = 8
     league_every: int = 1
     # Opponent sampling priority over the learner's per-opponent win-rate `x`:

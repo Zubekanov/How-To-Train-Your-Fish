@@ -23,6 +23,8 @@ import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 
+from fishrl.train.pfsp import HEURISTIC_KINDS, stat_key
+
 # A rolling "best so far" checkpoint, selected by MAXIMIN over the scripted anchors:
 # a panel's score is its LOWEST anchor win-rate (= the wr vs its hardest opponent,
 # in practice the newest testbench heuristic). Keying on one fixed anchor (the old
@@ -160,10 +162,10 @@ def _chunks(n: int, k: int) -> list:
 
 
 # Per-anchor eval seeds -- identical to panel_winrates() so reports are comparable.
-SEED_RANDOM, SEED_ATTACKER, SEED_HEURISTIC = 800_000, 700_000, 900_000
-SEED_HEURISTIC11 = 950_000
-SEED_HEURISTIC12 = 960_000
-SEED_HEURISTIC13 = 970_000
+SEED_RANDOM, SEED_ATTACKER = 800_000, 700_000
+SEED_HEURISTIC = {"heuristic": 900_000, "heuristic_1_1": 950_000, "heuristic_1_2": 960_000,
+                  "heuristic_1_3": 970_000, "heuristic_1_3_1": 980_000,
+                  "heuristic_1_3_2": 990_000, "heuristic_1_4": 1_000_000}
 SEED_FROZEN_A, SEED_FROZEN_B = 500_000, 510_000
 SEED_SEAT_DIAG = 100  # matches metrics.selfplay_seat_diagnostics default seed band
 
@@ -171,8 +173,8 @@ SEED_SEAT_DIAG = 100  # matches metrics.selfplay_seat_diagnostics default seed b
 # report rows' "wr_train": anchor -> [wins, games], eval convention). Frozen-self
 # is NOT harvestable: the league's past-selves are assorted ring members, not the
 # last-report snapshot this panel matches against.
-HARVEST_ANCHORS = ("heuristic", "heuristic11", "heuristic12", "heuristic13",
-                   "attacker", "random")
+HEURISTIC_ANCHORS = {stat_key(k): k for k in HEURISTIC_KINDS}     # anchor -> engine profile
+HARVEST_ANCHORS = tuple(HEURISTIC_ANCHORS) + ("attacker", "random")
 
 
 def plan_topup(targets: dict, harvest: dict | None) -> dict:
@@ -361,17 +363,10 @@ def _submit_anchors(ex, counts: dict, workers: int, shift: int = 0) -> dict:
                      for s, c in _chunks(counts["random"], workers)],
         "attacker": [ex.submit(_task_attacker, s, c, SEED_ATTACKER + shift)
                      for s, c in _even_chunks(counts["attacker"], workers)],
-        "heuristic": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC + shift)
-                      for s, c in _chunks(counts["heuristic"], workers)],
-        "heuristic11": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC11 + shift,
-                                  "heuristic_1_1")
-                        for s, c in _chunks(counts["heuristic11"], workers)],
-        "heuristic12": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC12 + shift,
-                                  "heuristic_1_2")
-                        for s, c in _chunks(counts["heuristic12"], workers)],
-        "heuristic13": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC13 + shift,
-                                  "heuristic_1_3")
-                        for s, c in _chunks(counts["heuristic13"], workers)],
+    } | {
+        anchor: [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC[profile] + shift, profile)
+                 for s, c in _chunks(counts[anchor], workers)]
+        for anchor, profile in HEURISTIC_ANCHORS.items()
     }
 
 
@@ -435,8 +430,7 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     # unchanged. Workers already run with set_num_threads(1).
     workers = max_workers or max(1, min(6, (os.cpu_count() or 2) - reserve_cores))
 
-    targets = {"heuristic": n_games, "heuristic11": n_games, "heuristic12": n_games,
-               "heuristic13": n_games,
+    targets = {**{k: n_games for k in HEURISTIC_ANCHORS},
                "attacker": n_attacker if n_attacker is not None else n_games,
                "random": n_random if n_random is not None else n_games}
     plan = plan_topup(targets, harvest)
@@ -480,10 +474,7 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     r = {
         "random": combined["random"],
         "attacker": combined["attacker"],
-        "heuristic": combined["heuristic"],
-        "heuristic11": combined["heuristic11"],   # versioned yardsticks
-        "heuristic12": combined["heuristic12"],
-        "heuristic13": combined["heuristic13"],
+        **{k: combined[k] for k in HEURISTIC_ANCHORS},   # v1.0 and the versioned yardsticks
         "frozen": (mw / dec) if dec else 0.5,
         # raw frozen-match counts so follow-mode cycles can be block-aggregated
         # (n_frozen=50 per cycle -> +-7pp alone; 8 cycles -> +-2.5pp)
@@ -563,8 +554,7 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
         "it": r["it"], "frozen_at": r["frozen_it"], "elapsed_h": r["elapsed_h"],
         "wall_time": time.time(), "n": r["n"], "workers": r["workers"], "took_s": r["took_s"],
         "frozen": r["frozen"], "random": r["random"], "attacker": r["attacker"],
-        "heuristic": r["heuristic"], "heuristic11": r["heuristic11"],
-        "heuristic12": r["heuristic12"], "heuristic13": r["heuristic13"],
+        **{k: r[k] for k in HEURISTIC_ANCHORS},
         "anchor_n": r["anchor_n"], "harvest_from": r["harvest_from"],
         **({"harvest_skipped": skipped} if skipped is not None else {}),
         "frozen_w": r.get("frozen_w"), "frozen_n": r.get("frozen_n"),
@@ -602,10 +592,9 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
     print(
         f"[eval it={r['it']} @{r['elapsed_h']:.2f}h n={r['n']} w={r['workers']} "
         f"took={r['took_s']:.1f}s] WR frozen@{r['frozen_it']}={r['frozen']:.3f}{fz8} "
-        f"random={r['random']:.3f} attacker={r['attacker']:.3f} heuristic={r['heuristic']:.3f} "
-        f"heuristic11={r['heuristic11']:.3f} heuristic12={r['heuristic12']:.3f} "
-        f"heuristic13={r['heuristic13']:.3f}"
-        f"{seat}{best}",
+        f"random={r['random']:.3f} attacker={r['attacker']:.3f} "
+        + " ".join(f"{k}={r[k]:.3f}" for k in HEURISTIC_ANCHORS)
+        + f"{seat}{best}",
         flush=True,
     )
 

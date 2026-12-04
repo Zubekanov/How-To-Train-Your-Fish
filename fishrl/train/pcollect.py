@@ -11,7 +11,7 @@ path), transitions come back as ordinary RolloutBuffers merged in spec order,
 and ALL bookkeeping (league EMAs, harvest counts, telemetry) stays on the main
 thread. What changes is wall-clock only.
 
-Costs shipped per iteration: the learner actor+guesser state_dicts to each
+Costs shipped per iteration: the learner actor state_dict to each
 worker chunk (a few MB of pickled CPU tensors — trivial against a multi-second
 iteration), plus a frozen past-self's weights riding with any pool-game spec
 against one. Workers pin torch to one thread each (parallelism is across
@@ -88,8 +88,7 @@ def _winit(lite: dict) -> None:
 
     import torch
 
-    from fishrl.models.guesser import HandGuesser
-    from fishrl.models.policy import MaskedActor, actor_in
+    from fishrl.models.policy import MaskedActor
 
     # Die with the parent. A gracefully-stopped trainer shuts the pool down, but
     # a hard-killed one (TerminateProcess) leaves the workers orphaned -- observed
@@ -104,46 +103,26 @@ def _winit(lite: dict) -> None:
 
     torch.set_num_threads(1)
     _apply_affinity(lite.get("affinity") or [])
-    from fishrl.data import features
-    from fishrl.spaces import masking
-    # Match the trainer's gates exactly: public encoding is on iff the diagnostic
-    # wants it OR the critic eats it; the text-change mask mode mirrors the run's.
-    features.set_public_encoding(lite.get("train_public", True)
-                                 or lite.get("critic_view", "god") in features.PUBLIC_FAMILY)
-    if lite.get("critic_view", "god") in features.PUBLIC_FAMILY:
-        features.set_public_view(lite["critic_view"])
-    masking.set_text_change_mode(lite.get("text_change_mode", "full"))
     from fishrl.train.scenarios import set_scenario_selfplay
     set_scenario_selfplay(lite.get("scenario_selfplay_frac", 0.0))
-    features.set_count_block(lite.get("obs_counts", False))
-    features.set_split_block(lite.get("obs_split", False))
-    features.set_ctx_block(lite.get("obs_ctx", False))
-    features.set_tgt_block(lite.get("obs_tgt", False))
     _G["owner_pid"] = int(lite.get("owner_pid", 0))
     _G["pool_names"] = list(lite.get("pool_names") or [])
     _G["pool_bytes"] = int(lite.get("pool_bytes", 0))
     _G["pool_free"] = lite.get("pool_free")            # mp.Queue of free block ids
     _G["pool_open"] = {}                               # id -> SharedMemory (attached lazily)
-    hidden = tuple(lite["hidden"])                        # guesser head width
-    ah = tuple(lite.get("actor_hidden", hidden))          # actor head width (may differ)
-    cd = int(lite.get("card_dim", 64))                    # entity card-embedding width
-    has_guesser = lite.get("belief_mode", "guesser") == "guesser"
-    _G.update(
-        lite=lite,
-        actor=MaskedActor(ah, lite["enc_actor"], cd, in_dim=actor_in()),
-        guesser=HandGuesser(hidden, lite["enc_guesser"], cd) if has_guesser else None,
-        opp_actor=MaskedActor(ah, lite["enc_actor"], cd, in_dim=actor_in()),
-        opp_guesser=HandGuesser(hidden, lite["enc_guesser"], cd) if has_guesser else None,
-    )
+    def net():
+        return MaskedActor(d=lite["d_model"], layers=lite["tf_layers"],
+                           heads=lite["tf_heads"], ctx_dim=lite["ctx_dim"])
+    _G.update(lite=lite, actor=net(), opp_actor=net())
     if lite.get("serve_shm"):
         # Batched-inference client: the LEARNER's forwards go to the central
         # server (fishrl.train.inference); local nets stay loaded as the
         # fallback and for frozen opponents. A failed claim just means this
         # worker runs local -- never fatal.
         try:
-            from fishrl.train.inference import ServedActor, ServedGuesser, _Client
+            from fishrl.train.inference import ServedActor, _Client
             cl = _Client(lite["serve_shm"], lite["serve_nslots"])
-            _G.update(served_actor=ServedActor(cl), served_guesser=ServedGuesser(cl))
+            _G.update(served_actor=ServedActor(cl))
         except Exception as e:                            # noqa: BLE001 -- degrade, don't die
             print(f"[infer] worker slot claim failed ({e!r}); running local", flush=True)
     if lite["scenario_names"]:
@@ -161,60 +140,43 @@ def _collect_one(spec: dict):
 
     if _G.get("served_actor") is not None and not _G.get("serve_dead"):
         try:
-            return _collect_one_with(spec, _G["served_actor"], _G["served_guesser"])
+            return _collect_one_with(spec, _G["served_actor"])
         except InferenceTimeout as e:
             _G["serve_dead"] = True
             print(f"[infer] server timeout ({e}); worker falls back to local nets",
                   flush=True)
-    return _collect_one_with(spec, _G["actor"], _G["guesser"])
+    return _collect_one_with(spec, _G["actor"])
 
 
-def _collect_one_with(spec: dict, actor, guesser):
-    from fishrl.train.belief_env import BeliefAugmentedEnv
+def _collect_one_with(spec: dict, actor):
+    from fishrl.env.aec_env import FishAEC
     from fishrl.train.collector import (actor_act_fn, collect_games,
                                         collect_heuristic_games, collect_vs_opponent)
 
     lite = _G["lite"]
     kind = spec["kind"]
-    bmode = lite.get("belief_mode",
-                     "guesser" if lite.get("use_belief", True) else "none")
-    cview = lite.get("critic_view", "god")
+    md, tcm = lite["max_decisions"], lite["text_change_mode"]
     if kind == "self":
-        benv = BeliefAugmentedEnv(guesser, mode=bmode,
-                                  max_decisions=lite["max_decisions"])
-        return collect_games(benv, actor_act_fn(actor), 1, spec["seed"],
-                             critic=None, max_decisions=lite["max_decisions"],
-                             critic_view=cview)
+        return collect_games(FishAEC(max_decisions=md, text_change_mode=tcm),
+                             actor_act_fn(actor), 1, spec["seed"], max_decisions=md)
     if kind == "scenario":
         from fishrl.train.scenarios import ScenarioEnv, get_scenario
-        senv = BeliefAugmentedEnv(
-            guesser, mode=bmode,
-            env=ScenarioEnv(get_scenario(spec["name"]),
-                            max_decisions=lite["max_decisions"]))
-        return collect_games(senv, actor_act_fn(actor), 1, spec["seed"],
-                             critic=None, max_decisions=lite["max_decisions"],
-                             critic_view=cview)
+        senv = ScenarioEnv(get_scenario(spec["name"]), max_decisions=md,
+                           text_change_mode=tcm)
+        return collect_games(senv, actor_act_fn(actor), 1, spec["seed"], max_decisions=md)
     if kind == "heuristic":
-        return collect_heuristic_games(guesser, actor, 1, spec["seed"], critic=None,
-                                       belief_mode=bmode,
-                                       max_decisions=lite["max_decisions"],
-                                       profile=spec["profile"], critic_view=cview)
+        return collect_heuristic_games(actor, 1, spec["seed"], max_decisions=md,
+                                       profile=spec["profile"], text_change_mode=tcm)
     # kind == "opponent": random / attacker / frozen past-self
     okind = spec["okind"]
     models = None
     if okind == "self":
         from fishrl.train.inference import load_np_state
-        a_state, g_state = spec["opp_state"]           # frozen nets ride with the spec
-        load_np_state(_G["opp_actor"], a_state)
-        if g_state is not None and _G["opp_guesser"] is not None:
-            load_np_state(_G["opp_guesser"], g_state)
-        models = SimpleNamespace(actor=_G["opp_actor"], guesser=_G["opp_guesser"])
+        load_np_state(_G["opp_actor"], spec["opp_state"])   # frozen net rides with the spec
+        models = SimpleNamespace(actor=_G["opp_actor"])
     member = SimpleNamespace(kind=okind, models=models)
-    learner = SimpleNamespace(actor=actor, guesser=guesser)
-    return collect_vs_opponent(learner, member, 1, spec["seed"], critic=None,
-                               belief_mode=bmode,
-                               max_decisions=lite["max_decisions"],
-                               learner_seat=spec["lseat"], critic_view=cview)
+    return collect_vs_opponent(actor, member, 1, spec["seed"], max_decisions=md,
+                               learner_seat=spec["lseat"], text_change_mode=tcm)
 
 
 _WRING = {"shm": None, "ver": -1}
@@ -281,38 +243,9 @@ def _raise_fd_limit(want: int = 65536) -> None:
         print(f"[pcollect] could not raise RLIMIT_NOFILE: {e!r}", flush=True)
 
 
-def sweep_stale_shm(root: str = "/dev/shm") -> int:
-    """Unlink fishrl_<owner>_<worker>_<n> blocks whose owner trainer is dead."""
-    if os.name != "posix" or not os.path.isdir(root):
-        return 0
-    n = 0
-    for fn in os.listdir(root):
-        if not fn.startswith("fishrl_"):
-            continue
-        try:
-            owner = int(fn.split("_")[1])
-        except (IndexError, ValueError):
-            continue
-        alive = True
-        try:
-            os.kill(owner, 0)
-        except ProcessLookupError:
-            alive = False
-        except PermissionError:
-            alive = True
-        if owner == os.getpid() or not alive:
-            try:
-                os.unlink(os.path.join(root, fn)); n += 1
-            except OSError:
-                pass
-    if n:
-        print(f"[pcollect] swept {n} stale shared-memory block(s)", flush=True)
-    return n
-
-
 _SHM_SEQ = [0]
 _SHM_TRANSPORT = os.name == "posix"           # POSIX shm persists until unlink; Windows
-_SHM_KEYS = ("x_act", "pub", "mask", "guess_in", "cnt", "god")   # frees it with the last handle
+_SHM_KEYS = ("x_act", "mask", "crit")                # frees it with the last handle
 
 
 def sweep_stale_shm(root: str = "/dev/shm") -> int:
@@ -494,8 +427,7 @@ def _collect_chunk(learner_blob, specs: list, torch_seed: int) -> bytes:
     if learner_blob is not None:
         learner_state = pickle.loads(learner_blob)     # numpy arrays only (see np_state):
         load_np_state(_G["actor"], learner_state["actor"])    # plain-pickled torch tensors
-        if "guesser" in learner_state and _G["guesser"] is not None:   # leak their storage
-            load_np_state(_G["guesser"], learner_state["guesser"])     # on loads
+                                                              # leak their storage on loads
     t0 = time.perf_counter()
     gap = (t0 - _WT["last_done"]) if _WT["last_done"] is not None else 0.0
     out = [(spec["idx"], _pack_buf(_collect_one(spec))) for spec in specs]
@@ -542,20 +474,9 @@ class ParallelCollector:
             from fishrl.train.scenarios import scenario_names
             scen_names = [n for n in scenario_names()
                           if cfg.scenario_weights.get(n, 1.0) > 0]
-        lite = {"hidden": tuple(cfg.hidden),
-                # actor may be sized differently from the guesser (actor_hidden), and
-                # both entity nets need card_dim -- workers must build the SAME shapes
-                # or the shipped weights won't load into them.
-                "actor_hidden": tuple(cfg.head_hidden("actor")), "card_dim": cfg.card_dim,
-                "enc_actor": cfg.enc_for("actor"), "enc_guesser": cfg.enc_for("guesser"),
-                "use_belief": cfg.use_belief, "max_decisions": cfg.max_decisions,
-                "train_public": cfg.train_public,
-                "belief_mode": cfg.belief_mode, "critic_view": cfg.critic_view,
+        lite = {"d_model": cfg.d_model, "tf_layers": cfg.tf_layers, "tf_heads": cfg.tf_heads,
+                "ctx_dim": cfg.ctx_dim, "amp": cfg.amp, "max_decisions": cfg.max_decisions,
                 "text_change_mode": cfg.text_change_mode,
-                "obs_counts": bool(getattr(cfg, "obs_counts", False)),
-                "obs_split": bool(getattr(cfg, "obs_split", False)),
-                "obs_ctx": bool(getattr(cfg, "obs_ctx", False)),
-                "obs_tgt": bool(getattr(cfg, "obs_tgt", False)),
                 "scenario_selfplay_frac": float(getattr(cfg, "scenario_selfplay_frac", 0.0)),
                 "scenario_names": scen_names,
                 "owner_pid": os.getpid(),
@@ -632,14 +553,12 @@ class ParallelCollector:
                                        initializer=_winit, initargs=(self._lite,))
 
     @staticmethod
-    def opp_state_for(member) -> tuple:
-        """A frozen past-self's nets as CPU state_dicts, shipped WITH its spec.
+    def opp_state_for(member) -> dict:
+        """A frozen past-self's actor as a numpy state_dict, shipped WITH its spec.
         Workers are anonymous under ProcessPoolExecutor, so a ship-once cache
         can't guarantee coverage -- and at 1-2 pool games per iteration, a few
-        MB alongside the per-chunk learner shipment is noise. The guesser leg is
-        None for a bookkeeper-mode past-self (nothing to freeze)."""
-        g = getattr(member.models, "guesser", None)
-        return (_cpu_state(member.models.actor), _cpu_state(g) if g is not None else None)
+        MB alongside the per-chunk learner shipment is noise."""
+        return _cpu_state(member.models.actor)
 
     def submit(self, m, specs: list, it: int, per_game: bool = False) -> list:
         """Ship the CURRENT weights of `m` and start the specs' games on the pool;
@@ -650,10 +569,8 @@ class ParallelCollector:
         are played with is fixed at submit time regardless of later updates to `m`."""
         for i, s in enumerate(specs):
             s["idx"] = i
-        learner_blob = pickle.dumps(
-            {"actor": _cpu_state(m.actor),
-             **({"guesser": _cpu_state(m.guesser)} if m.guesser is not None else {})},
-            protocol=pickle.HIGHEST_PROTOCOL)          # serialize ONCE, memcpy per chunk
+        learner_blob = pickle.dumps({"actor": _cpu_state(m.actor)},
+                                    protocol=pickle.HIGHEST_PROTOCOL)          # serialize ONCE, memcpy per chunk
         self._last_blob = learner_blob                 # for gather's resubmit path
         ring_ref = self._ring_write(learner_blob)
         if self._server is not None:

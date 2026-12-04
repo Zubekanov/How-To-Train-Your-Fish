@@ -1,9 +1,10 @@
 """Crash-safe training checkpoints for the long-running self-play service.
 
-A checkpoint is a single torch-serialised dict (schema ``format: 1``) holding EVERYTHING
-needed to resume `train()` mid-run with full continuity: all four model state_dicts, the
-frozen-self anchor, the three optimizer states, RNG state, the iteration counter, and the
-cumulative wall-clock. `latest.pt` is the canonical resume target; `step_*.pt` milestones are
+A checkpoint is a single torch-serialised dict (schema ``format: 2``) holding EVERYTHING
+needed to resume `train()` mid-run with full continuity: the actor and critic state_dicts,
+their two optimizer states, the league, RNG state, the iteration counter, the cumulative
+wall-clock, and the observation layout fingerprint (``config.layout_id``) the weights were
+trained against. `latest.pt` is the canonical resume target; `step_*.pt` milestones are
 kept for inspection/rollback only.
 
 Writes are ATOMIC: serialise to ``<path>.tmp``, fsync, then ``os.replace`` onto the final name
@@ -19,7 +20,7 @@ import time
 import torch
 
 LATEST = "latest.pt"
-FORMAT = 1
+FORMAT = 2
 
 
 def latest_path(ckpt_dir: str) -> str:

@@ -41,20 +41,20 @@ def test_gae_terminal_only_reward_matches_outcome():
 
 
 def test_critic_consistency_on_real_state():
-    """V_p1(g) == -V_p2(g) using the actual privileged critic on a real state."""
+    """V_p1(g) == -V_p2(g) using the actual critic on a real state."""
     import torch
     from fishrl.forgetful_fish import engine as E
     from fishrl.forgetful_fish.cards import load_decklist
-    from fishrl.data.features import encode_god
-    from fishrl.models.estimators import PrivilegedCritic
+    from fishrl.models.estimators import Critic
+    from fishrl.obs.encoder import encode_critic
 
     g = E.new_multiplayer_game(load_decklist(), p1_name="p1", p2_name="p2", seed=1)
     E.choose_play_order(g, g.pending.player, "first")
     while g.pending is not None and g.pending.type == "mulligan":
         E.mulligan_decision(g, g.pending.player, "keep")
-    critic = PrivilegedCritic()
+    critic = Critic(d=32, layers=1, heads=2, ctx_dim=64, hidden=(32,))
     with torch.no_grad():
-        p_p1 = float(critic.p1_winprob(torch.as_tensor(encode_god(g)).unsqueeze(0))[0])
+        p_p1 = float(critic.p1_winprob(torch.as_tensor(encode_critic(g)).unsqueeze(0))[0])
     v1 = p1_winprob_to_seat_value(p_p1, "p1")
     v2 = p1_winprob_to_seat_value(p_p1, "p2")
     assert abs(v1 + v2) < 1e-6

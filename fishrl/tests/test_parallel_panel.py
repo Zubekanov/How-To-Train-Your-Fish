@@ -17,7 +17,7 @@ from fishrl.eval.parallel_panel import (BEST, BEST_META, _even_chunks, _maybe_sa
                                         plan_topup)
 from fishrl.train import checkpoint as ckpt
 from fishrl.train.config import Config
-from fishrl.train.train_loop import _model_state, build_models
+from fishrl.train.train_loop import _arch_record, _model_state, build_models
 
 slow = pytest.mark.skipif(
     not os.environ.get("FISHRL_SLOW_TESTS"),
@@ -29,9 +29,7 @@ def _write_ckpt(path: str, cfg: Config):
     frozen = build_models(cfg)
     ckpt.save_checkpoint(path, {
         "format": ckpt.FORMAT,
-        "config": {"seed": cfg.seed, "encoders": {n: cfg.enc_for(n)
-                   for n in ("actor", "critic", "guesser", "public")},
-                   "use_belief": cfg.use_belief, "critic_hidden": cfg.critic_hidden},
+        "config": _arch_record(cfg),
         "done": 3, "frozen_it": 1, "elapsed": 12.0,
         "models": _model_state(m), "frozen": _model_state(frozen),
     })

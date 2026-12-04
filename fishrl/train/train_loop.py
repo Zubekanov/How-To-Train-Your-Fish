@@ -1,13 +1,10 @@
-"""Orchestration: warmup, then iterate {collect self-play, PPO, aux updates}.
-
-The guesser is frozen during each iteration's collection + PPO update (stable actor
-input distribution) and slow-refreshed by `aux_update` between iterations.
+"""Orchestration: critic warmup, then iterate {collect, PPO update}.
 
 Logging is consolidated: rather than a line per iteration, `train` accumulates the
 per-iter losses and emits ONE status line every `cfg.report_every_seconds` (default
-hourly) plus a final line. Each status line carries the window-mean losses, estimator
-calibration + guesser MAE on the latest batch, and current win-rates vs the
-frozen-self / random / attacker / heuristic anchors.
+hourly) plus a final line. Each status line carries the window-mean losses, critic
+calibration, game telemetry and (optionally) win-rates vs the frozen-self / random /
+attacker / heuristic anchors.
 """
 from __future__ import annotations
 
@@ -25,15 +22,15 @@ import numpy as np
 import torch
 
 from fishrl.data.buffer import RolloutBuffer
+from fishrl.eval.metrics import TURN_BUCKETS, TURN_MAX
 from fishrl.models import device_of
-from fishrl.models.estimators import PrivilegedCritic, PublicEstimator, make_critic
-from fishrl.models.guesser import HandGuesser
-from fishrl.data import features
-from fishrl.train import stackprof
-from fishrl.models.policy import ACTOR_IN, MaskedActor
+from fishrl.models.estimators import Critic
+from fishrl.models.policy import MaskedActor
+from fishrl.obs import encoder as E
 from fishrl.train import checkpoint as ckpt
+from fishrl.train import stackprof
 from fishrl.train import stats as stats_io
-from fishrl.train.belief_env import BeliefAugmentedEnv
+from fishrl.train import sysstats
 from fishrl.train.collector import (
     actor_act_fn,
     collect_games,
@@ -42,9 +39,8 @@ from fishrl.train.collector import (
     fill_critic_values,
 )
 from fishrl.train.config import Config
-from fishrl.train import sysstats
-from fishrl.train.pfsp import SCRIPTED_KINDS, LeagueMember, PFSPLeague
-from fishrl.train.ppo import aux_update, ppo_update
+from fishrl.train.pfsp import SCRIPTED_KINDS, PFSPLeague
+from fishrl.train.ppo import make_optimizers, ppo_update, set_lr
 from fishrl.spaces import action_space as A
 
 # The two PLAY_ORDER action ids (0=play first, 1=draw first): the window
@@ -57,142 +53,74 @@ _CF_SECOND = A.aid("PLAY_ORDER", 1)
 @dataclass
 class Models:
     actor: MaskedActor
-    critic: PrivilegedCritic          # or PublicCritic when cfg.critic_view == "public"
-    guesser: HandGuesser | None = None    # None in belief_mode="bookkeeper"/"none" runs
-    public: PublicEstimator | None = None  # None when the critic IS the public head
+    critic: Critic
 
 
-NETS = ("actor", "critic", "guesser", "public")
+NETS = ("actor", "critic")
+
+# Config keys that define the network shapes and the observation contract: saved in
+# every checkpoint and read back by config_from_checkpoint.
+ARCH_KEYS = ("d_model", "tf_layers", "tf_heads", "ctx_dim", "critic_hidden",
+             "text_change_mode", "critic_deckout_aux")
 
 
-def _present_nets(m: Models):
-    """(name, net) for the nets this run actually has — the iteration every
-    state/snapshot/encoder helper uses so 4-net (legacy) and 2-net (v3) Models
-    both work."""
-    return [(n, getattr(m, n)) for n in NETS if getattr(m, n) is not None]
+def make_actor(cfg: Config) -> MaskedActor:
+    return MaskedActor(d=cfg.d_model, layers=cfg.tf_layers, heads=cfg.tf_heads,
+                       ctx_dim=cfg.ctx_dim).to(cfg.device)
 
 
 def build_models(cfg: Config) -> Models:
     torch.manual_seed(cfg.seed)
-    dev = cfg.device
-    guesser = public = None
-    if getattr(cfg, "has_guesser", True):
-        guesser = HandGuesser(cfg.head_hidden("guesser"), cfg.enc_for("guesser"),
-                              cfg.card_dim).to(dev)
-    if getattr(cfg, "has_public", True):
-        public = PublicEstimator(cfg.head_hidden("public"), cfg.enc_for("public"),
-                                 cfg.card_dim).to(dev)
-    # The count block is a process-wide layout switch (features.set_count_block): every
-    # loader goes through build_models, so the encoders agree with the nets built here.
-    counts = bool(getattr(cfg, "obs_counts", False))
-    if counts:
-        assert cfg.belief_mode == "bookkeeper" and cfg.critic_view == "hands", "obs_counts rides the bookkeeper belief and the hands critic"
-    features.set_count_block(counts)
-    split = bool(getattr(cfg, "obs_split", False))
-    if split:
-        assert counts, "obs_split rides on top of obs_counts (same tail, same nets)"
-    features.set_split_block(split)
-    ctx = bool(getattr(cfg, "obs_ctx", False))
-    if ctx:
-        assert split, "obs_ctx rides on top of obs_split (tail column order)"
-    features.set_ctx_block(ctx)
-    tgt = bool(getattr(cfg, "obs_tgt", False))
-    if tgt:
-        assert ctx, "obs_tgt rides on top of obs_ctx (tail column order)"
-    features.set_tgt_block(tgt)
-    extra = (features.COUNT_DIM if counts else 0) + (features.SPLIT_DIM if split else 0)
-    # the ctx pack widths differ per net: the critic additionally carries the
-    # step/pending/combat/pay context the actor already has in its globals
-    extra_a = extra + (features.CTX_DIM if ctx else 0) + (features.TGT_DIM if tgt else 0)
-    extra_c = extra + ((features.CTX_DIM + features.CRITIC_CTX_EXTRA) if ctx else 0) \
-        + (features.TGT_DIM if tgt else 0)
-    return Models(
-        MaskedActor(cfg.head_hidden("actor"), cfg.enc_for("actor"), cfg.card_dim,
-                    in_dim=ACTOR_IN + extra_a).to(dev),
-        make_critic(getattr(cfg, "critic_view", "god"), cfg.head_hidden("critic"),
-                    cfg.enc_for("critic"), cfg.card_dim, extra_in=extra_c).to(dev),
-        guesser, public,
-    )
+    critic = Critic(d=cfg.d_model, layers=cfg.tf_layers, heads=cfg.tf_heads,
+                    ctx_dim=cfg.ctx_dim, hidden=tuple(cfg.critic_hidden)).to(cfg.device)
+    return Models(make_actor(cfg), critic)
+
+
+def _arch_record(cfg: Config) -> dict:
+    rec = {k: getattr(cfg, k) for k in ARCH_KEYS}
+    rec["critic_hidden"] = list(cfg.critic_hidden)
+    return rec | {"seed": cfg.seed, "layout_id": E.LAYOUT_ID}
+
+
+def check_layout(cd: dict) -> None:
+    """Refuse weights trained against a different observation layout."""
+    saved = cd.get("layout_id")
+    if saved != E.LAYOUT_ID:
+        raise ValueError(f"checkpoint observation layout {saved!r} != this build's "
+                         f"{E.LAYOUT_ID!r}; the weights do not fit this encoder")
 
 
 def config_from_checkpoint(cd: dict, **overrides) -> Config:
-    """Rebuild a Config from a checkpoint's saved `config` dict, reading EVERY
-    architecture key the model shapes depend on (encoders, head widths, card_dim)
-    so a reloaded model matches the saved state_dict. This is the ONE place that
-    knows the checkpoint->architecture mapping -- all loaders (train resume, eval
-    panels, probes, migrations) go through it, so adding a new architecture knob
-    can never silently break a subset of loaders again. Missing keys fall back to
-    the historic defaults, so pre-existing checkpoints (no hidden/card_dim keys)
-    reconstruct the old flat/(256,256)/d64 architecture unchanged.
-
-    `overrides` win over the saved values -- for the RUNTIME knobs (device, iters,
-    pool_frac, ...) that are not part of the saved architecture."""
-    # v3 payloads carry only the nets they built in `encoders`; .get(n) leaves the
-    # per-net encoder at None for absent nets (enc_for then falls back to the base,
-    # which is harmless -- the net is never constructed).
-    per_net = {f"{n}_encoder": cd["encoders"].get(n) for n in NETS}
-    ah = cd.get("actor_hidden")
-    # Architecture-defining v3 keys, with legacy defaults so every pre-v3 checkpoint
-    # reconstructs unchanged: belief_mode falls back to the old use_belief bool,
-    # critic_view to "god". critic_deckout_aux is a RUNTIME knob (resume-tunable),
-    # carried here only as the checkpoint's last value; CLI overrides win.
-    belief_mode = cd.get("belief_mode",
-                         "guesser" if cd.get("use_belief", True) else "none")
-    kw = dict(
-        seed=cd.get("seed", 0),
-        use_belief=cd.get("use_belief", True),
-        belief_mode=belief_mode,
-        critic_view=cd.get("critic_view", "god"),
-        critic_deckout_aux=float(cd.get("critic_deckout_aux", 0.0)),
-        text_change_mode=cd.get("text_change_mode", "full"),
-        obs_counts=bool(cd.get("obs_counts", False)),
-        obs_split=bool(cd.get("obs_split", False)),
-        obs_ctx=bool(cd.get("obs_ctx", False)),
-        obs_tgt=bool(cd.get("obs_tgt", False)),
-        hidden=tuple(cd.get("hidden", (256, 256))),
-        actor_hidden=tuple(ah) if ah is not None else None,
-        critic_hidden=tuple(cd.get("critic_hidden", (512, 512, 256))),
-        card_dim=int(cd.get("card_dim", 64)),
-        **per_net,
-    )
-    kw.update(overrides)          # runtime knobs (and explicit CLI values) win
+    """Rebuild a Config from a checkpoint's saved `config` dict. This is the ONE
+    place that knows the checkpoint -> architecture mapping; every loader (train
+    resume, eval panels, serve) goes through it. `overrides` win over the saved
+    values -- for the RUNTIME knobs (device, iters, pool_frac, ...)."""
+    check_layout(cd)
+    kw = {k: cd[k] for k in ARCH_KEYS}
+    kw["critic_hidden"] = tuple(kw["critic_hidden"])
+    kw["seed"] = cd.get("seed", 0)
+    kw.update(overrides)
     return Config(**kw)
 
 
 def _snapshot(m: Models) -> Models:
-    """Frozen (eval-mode, grad-free) deep copy of the policy + guesser used as the
-    'vs frozen self' anchor. Critic/public are copied along but unused by the panel."""
+    """Frozen (eval-mode, grad-free) deep copy used as the 'vs frozen self' anchor."""
     s = copy.deepcopy(m)
-    for _n, net in _present_nets(s):
+    for n in NETS:
+        net = getattr(s, n)
         net.eval()
         for p in net.parameters():
             p.requires_grad_(False)
     return s
 
 
-def _encoders(cfg: Config) -> dict:
-    """The checkpoint's architecture record: encoder per BUILT net only (a v3
-    payload simply has no guesser/public keys — the discriminator legacy loaders
-    key on via .get())."""
-    nets = ["actor", "critic"]
-    if getattr(cfg, "has_guesser", True):
-        nets.append("guesser")
-    if getattr(cfg, "has_public", True):
-        nets.append("public")
-    return {n: cfg.enc_for(n) for n in nets}
-
-
 def _model_state(m: Models) -> dict:
-    return {n: net.state_dict() for n, net in _present_nets(m)}
+    return {n: getattr(m, n).state_dict() for n in NETS}
 
 
 def _load_model_state(m: Models, state: dict) -> None:
-    # Present-net ∩ payload keys: a legacy 4-net payload loads into a legacy Models,
-    # a v3 2-net payload into a v3 Models; a legacy payload loaded by a v3 Models
-    # (or vice versa) is an architecture mismatch the resume guard rejects upstream.
-    for n, net in _present_nets(m):
-        if n in state:
-            net.load_state_dict(state[n])
+    for n in NETS:
+        getattr(m, n).load_state_dict(state[n])
 
 
 def _harvest_count(entry: list, game_winners: list, lseat: str) -> None:
@@ -242,44 +170,24 @@ def train(cfg: Config, models: Models | None = None, log=print,
 
     Logging is consolidated into a status line emitted every cfg.report_every_seconds
     (plus a final line) -- see module docstring."""
-    from fishrl.eval.metrics import (calib_from_sums, estimator_metrics, guesser_mae,
-                                     jump_from_sums, panel_winrates)
+    from fishrl.eval.metrics import (calib_from_sums, critic_metrics, jump_from_sums,
+                                     panel_winrates)
     from fishrl.train.warmup import warmup
-    from fishrl.data import features
-    from fishrl.spaces import masking
-    # Public encoding is ON iff the diagnostic wants it OR the critic eats it — the
-    # v3 landmine: with critic_view="public" a train_public=False gate would zero the
-    # critic's own food (fill_critic_values also hard-asserts against this).
-    features.set_public_encoding(cfg.train_public or cfg.critic_view in features.PUBLIC_FAMILY)
-    if cfg.critic_view in features.PUBLIC_FAMILY:
-        features.set_public_view(cfg.critic_view)
-    masking.set_text_change_mode(getattr(cfg, "text_change_mode", "full"))
     from fishrl.train.scenarios import selfplay_mode, set_scenario_selfplay
     set_scenario_selfplay(getattr(cfg, "scenario_selfplay_frac", 0.0))
     m = models or build_models(cfg)
-
-    opt_ppo = torch.optim.Adam(list(m.actor.parameters()) + list(m.critic.parameters()), lr=cfg.lr_ppo)
-    opt_g = (torch.optim.Adam(m.guesser.parameters(), lr=cfg.lr_guesser)
-             if m.guesser is not None else None)
-    opt_p = (torch.optim.Adam(m.public.parameters(), lr=cfg.lr_public)
-             if m.public is not None else None)
+    opt_actor, opt_critic = make_optimizers(m.actor, m.critic, cfg)
 
     # Mutable run state (the resume-vs-warmup branch below sets the initial values). The
     # 'frozen self' anchor is the post-warmup policy, re-snapshot at every status report, so
     # 'vs frozen' reads as improvement over the previous report's self (>0.5 still improving).
     done = 0
     frozen_it = 0
-    # Handoff origin: the iteration a critic swap / bootstrap happened at. The
-    # freeze-actor phase and the KL-to-teacher anneal count from HERE, so an in-place
-    # critic replacement (swap_critic) gets its warmup without resetting `done`.
-    # 0 for every checkpoint written before 2026-08-21 -> the absolute-iteration
-    # behaviour those runs were launched with.
-    handoff_start = 0
     elapsed_offset = 0.0           # cumulative training seconds carried across restarts
     frozen: Models | None = None
     KEYS = ("policy_loss", "critic_loss", "entropy", "approx_kl", "clip_frac",
-            "guesser_loss", "public_loss", "deckout_aux_loss",
-            "gns_b", "gns_tr_sigma", "gns_g2", "critic_consist_loss")
+            "deckout_aux_loss", "gns_b", "gns_tr_sigma", "gns_g2", "critic_consist_loss",
+            "grad_norm_actor", "grad_norm_critic", "lr_scale")
     acc = {k: 0.0 for k in KEYS}
     win_iters = win_T = 0
     # Window sums for the by-turn calibration (n/sq/hit per turn slot + per bucket).
@@ -287,8 +195,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # batch's ~360 games are ~250 effective samples per turn cell (decisions within a
     # game share the outcome, ICC ~0.96), which reads as vertical streaks on the
     # by-turn graph; pooling the window's ~50k games removes them.
-    calib_turn = np.zeros((3, features.TURN_MAX))
-    calib_bucket = {lbl: np.zeros(3) for lbl, _lo, _hi in features.TURN_BUCKETS}
+    calib_turn = np.zeros((3, TURN_MAX))
+    calib_bucket = {lbl: np.zeros(3) for lbl, _lo, _hi in TURN_BUCKETS}
     # Window det-transition |dV| sums (n / sum / 1000-bin hist): the jump telemetry
     # pooled over every batch scored this report instead of the last one (2026-08-29).
     jwin = {"n": 0, "sum": 0.0, "hist": np.zeros(1000)}
@@ -363,11 +271,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
         tick_pending = False
         last_tick_flush = time.perf_counter()
     scen_mix: dict = {}            # scenario games played this window (DEBUG logging only)
-    last_batch = None
     # Critic calibration is scored on each batch BEFORE the update touches it (an
     # honest online held-out estimate: the critic has never seen these games). Scored
     # after the update it measured the fit to the batch just trained on, which a
-    # critic that can fingerprint games (critic_view="hands") drives to ~0 Brier
+    # critic that can fingerprint games (it sees both hands) drives to ~0 Brier
     # regardless of how it generalises (2026-08-21; held-out probe showed .28 while
     # the post-update number read .03).
     last_pre_est: dict = {}
@@ -397,27 +304,11 @@ def train(cfg: Config, models: Models | None = None, log=print,
     def _payload() -> dict:
         return {
             "format": ckpt.FORMAT,
-            # Full architecture record so every loader (config_from_checkpoint) rebuilds
-            # the EXACT model shapes -- hidden/actor_hidden/card_dim were previously implicit
-            # (always the defaults), which would silently mismatch a resized model.
-            "config": {"seed": cfg.seed, "encoders": _encoders(cfg),
-                       "use_belief": cfg.use_belief, "critic_hidden": list(cfg.critic_hidden),
-                       "hidden": list(cfg.hidden),
-                       "actor_hidden": (list(cfg.actor_hidden)
-                                        if cfg.actor_hidden is not None else None),
-                       "card_dim": cfg.card_dim,
-                       "belief_mode": cfg.belief_mode, "critic_view": cfg.critic_view,
-                       "critic_deckout_aux": cfg.critic_deckout_aux,
-                       "text_change_mode": cfg.text_change_mode,
-                       "obs_counts": cfg.obs_counts, "obs_split": cfg.obs_split,
-                       "obs_ctx": cfg.obs_ctx, "obs_tgt": cfg.obs_tgt},
+            "config": _arch_record(cfg),
             "done": done, "elapsed": total_elapsed(), "frozen_it": frozen_it,
-            "handoff_start": handoff_start,
             "warmup_done": True,
             "models": _model_state(m), "frozen": _model_state(frozen),
-            "optim": {"ppo": opt_ppo.state_dict(),
-                      **({"g": opt_g.state_dict()} if opt_g is not None else {}),
-                      **({"p": opt_p.state_dict()} if opt_p is not None else {})},
+            "optim": {"actor": opt_actor.state_dict(), "critic": opt_critic.state_dict()},
             "rng": _rng_state(cfg.device),
             # League continuity across restarts: member EMAs + the past-self ring.
             # Absent in pre-persistence checkpoints (resume tolerates that).
@@ -445,11 +336,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # the parallel, out-of-band evaluator (fishrl.eval.parallel_panel) on a timer
         # instead, so training never stalls for win rates.
         wr = (panel_winrates(m, frozen=frozen, n_games=cfg.report_winrate_games,
-                             max_decisions=cfg.max_decisions, use_belief=cfg.use_belief)
+                             max_decisions=cfg.max_decisions,
+                             text_change_mode=cfg.text_change_mode)
               if cfg.report_winrate_games > 0 else None)
         est = dict(last_pre_est)                         # pre-update (held-out) calibration
-        if not cfg.train_public:                         # pub head disabled -> its calib is meaningless
-            est = {k: v for k, v in est.items() if not k.startswith("pub_")}
         est.pop("_calib_sums", None)
         est.pop("_jump_sums", None)
         # Window-pooled |dV| jump (same move as the calib headline): the per-batch
@@ -468,9 +358,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
                    if calib_turn[0].sum() > 0 else None)
         c_acc = (win_cal or est).get("critic_acc", float("nan"))
         c_brier = (win_cal or est).get("critic_brier", float("nan"))
-        gmae = (guesser_mae(m, last_batch)
-                if (last_batch is not None and m.guesser is not None) else float("nan"))
-        v3 = cfg.critic_view in features.PUBLIC_FAMILY
         eval_s = time.perf_counter() - t0
         dt_h = max(now - last_report, 1e-9) / 3600.0
         nan = float("nan")
@@ -527,7 +414,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
         gns_b = (acc["gns_tr_sigma"] / max(win_iters, 1)) / _g2 if _g2 > 0 else nan
         wt = pcol.pop_timing() if pcol is not None else {}
         stackprof.report(log)
-        brier_gap = (est["pub_brier"] - est["priv_brier"]) if "pub_brier" in est else nan
         game_str = (
             f" | games={games} len={len_full:.1f} slen={len_scen:.1f} "
             f"trunc={trunc_rate:.2f} draw={draw_rate:.2f} "
@@ -535,33 +421,20 @@ def train(cfg: Config, models: Models | None = None, log=print,
             f"seat_p1={seat_p1:.2f} play={play_wr:.2f} fdec={fdec:.2f} | wall collect={collect_frac:.2f} book={book_frac:.2f} gns_b={gns_b:.0f}"
             + (f" worker gap/play={wt['worker_gap_s']:.2f}/{wt['worker_play_s']:.2f}s" if wt else "")
         )
-        if v3:
-            # v3 status format: no guesser/public tokens; one critic calib group +
-            # the parity-aux loss. Parsed by backfill_stats' both-era regex.
-            # per-turn Brier (t1-10/11-20/21-30/31+) rides after aux=; backfill's regex
-            # stops at aux= so the token is tolerated by both eras' parsers
-            by_turn = "/".join(f"{est.get(f'critic_brier_{lbl}', nan):.2f}"
-                               for lbl, _lo, _hi in features.TURN_BUCKETS)
-            calib_str = (
-                f"calib critic(acc={c_acc:.2f},"
-                f"brier={c_brier:.2f}) "
-                f"aux={mean.get('deckout_aux_loss', nan):.3f} brier/t={by_turn} "
-                f"jump={j_mean:.3f}/{j_p90:.3f}"
-            )
-            head_str = ""
-        else:
-            calib_str = (
-                f"calib priv(acc={est.get('priv_acc', nan):.2f},brier={est.get('priv_brier', nan):.2f}) "
-                f"pub(acc={est.get('pub_acc', nan):.2f},brier={est.get('pub_brier', nan):.2f}) "
-                f"gap={brier_gap:.2f} gmae={gmae:.2f}"
-            )
-            head_str = f"guess={mean['guesser_loss']:.3f} pub={mean['public_loss']:.3f} "
+        by_turn = "/".join(f"{est.get(f'critic_brier_{lbl}', nan):.2f}"
+                           for lbl, _lo, _hi in TURN_BUCKETS)
+        calib_str = (
+            f"calib critic(acc={c_acc:.2f},brier={c_brier:.2f}) "
+            f"aux={mean.get('deckout_aux_loss', nan):.3f} brier/t={by_turn} "
+            f"jump={j_mean:.3f}/{j_p90:.3f}"
+        )
         log(
             f"[status {tag} it={done} (+{win_iters}, {win_iters / dt_h:.1f}/h) T={win_T}] "
             f"pi={mean['policy_loss']:.3f} V={mean['critic_loss']:.3f} "
             f"H={mean['entropy']:.3f} kl={mean['approx_kl']:.4f} "
-            f"clip={mean['clip_frac']:.2f} "
-            + head_str + "| " + calib_str + opp_str + game_str + wr_str
+            f"clip={mean['clip_frac']:.2f} gn={mean['grad_norm_actor']:.2f}/"
+            f"{mean['grad_norm_critic']:.2f} lr={mean['lr_scale']:.2f} "
+            "| " + calib_str + opp_str + game_str + wr_str
         )
         # Per-scenario curriculum members (carve-out league or the main league's
         # scenario anchors) — feeds both the stats.json report and the [scenario]
@@ -590,37 +463,28 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 "iters": win_iters, "iters_per_h": win_iters / dt_h, "transitions": win_T,
                 "policy_loss": mean["policy_loss"], "critic_loss": mean["critic_loss"],
                 "entropy": mean["entropy"], "approx_kl": mean["approx_kl"],
-                # Era-keyed calibration block: v3 rows carry critic_* (+ the parity-aux
-                # loss); legacy rows keep the historic guesser/priv/pub/gmae fields.
-                **({"critic_acc": c_acc,                 # window-pooled (2026-08-29)
-                    "critic_brier": c_brier,
-                    "critic_calib_n": (win_cal or {}).get("n"),
-                    "critic_acc_batch": est.get("critic_acc"),   # last-batch (legacy sense)
-                    "critic_brier_batch": est.get("critic_brier"),
-                    "deckout_aux_loss": mean.get("deckout_aux_loss"),
-                    # per-turn calibration buckets (pre-update, same forward)
-                    **{k: est.get(k) for lbl, _lo, _hi in features.TURN_BUCKETS
-                       for k in (f"critic_brier_{lbl}", f"critic_acc_{lbl}", f"critic_n_{lbl}")},
-                    # turn-by-turn arrays (index t-1; last slot pools TURN_MAX+), same forward
-                    "critic_turn": est.get("critic_turn"),
-                    # same arrays aggregated over EVERY batch scored this window (~50k
-                    # games vs the last batch's 360): the low-noise companion series --
-                    # per-batch cells are ~250 effective samples (ICC~0.96 within game)
-                    "critic_turn_win": (win_cal or {}).get("critic_turn"),
-                    # deterministic-transition |dV| (same seat, same game, same turn, no
-                    # opponent decision between): mean / p90 / pair count -- window-
-                    # pooled since 2026-08-29, last batch rides as *_batch
-                    "critic_jump_mean": j_mean,
-                    "critic_jump_p90": j_p90,
-                    "critic_jump_n": j_n,
-                    "critic_jump_mean_batch": est.get("critic_jump_mean"),
-                    "critic_jump_p90_batch": est.get("critic_jump_p90"),
-                    "critic_consist_loss": mean.get("critic_consist_loss")}
-                   if v3 else
-                   {"guesser_loss": mean["guesser_loss"], "public_loss": mean["public_loss"],
-                    "priv_acc": est.get("priv_acc"), "pub_acc": est.get("pub_acc"),
-                    "priv_brier": est.get("priv_brier"), "pub_brier": est.get("pub_brier"),
-                    "brier_gap": brier_gap, "gmae": gmae}),
+                "grad_norm_actor": mean["grad_norm_actor"],
+                "grad_norm_critic": mean["grad_norm_critic"],
+                "lr_scale": mean["lr_scale"],
+                "critic_acc": c_acc,                     # window-pooled
+                "critic_brier": c_brier,
+                "critic_calib_n": (win_cal or {}).get("n"),
+                "critic_acc_batch": est.get("critic_acc"),
+                "critic_brier_batch": est.get("critic_brier"),
+                "deckout_aux_loss": mean.get("deckout_aux_loss"),
+                # per-turn calibration buckets (pre-update, same forward)
+                **{k: est.get(k) for lbl, _lo, _hi in TURN_BUCKETS
+                   for k in (f"critic_brier_{lbl}", f"critic_acc_{lbl}", f"critic_n_{lbl}")},
+                "critic_turn": est.get("critic_turn"),
+                "critic_turn_win": (win_cal or {}).get("critic_turn"),
+                # mana-payment |dV|: mean / p90 / pair count (window-pooled; last
+                # batch rides as *_batch)
+                "critic_jump_mean": j_mean,
+                "critic_jump_p90": j_p90,
+                "critic_jump_n": j_n,
+                "critic_jump_mean_batch": est.get("critic_jump_mean"),
+                "critic_jump_p90_batch": est.get("critic_jump_p90"),
+                "critic_consist_loss": mean.get("critic_consist_loss"),
                 "clip_frac": mean["clip_frac"],
                 # window game telemetry (NaN -> null via the sanitizer below)
                 "games": games, "dec_per_game": len_full, "scen_dec_per_game": len_scen,
@@ -847,46 +711,21 @@ def train(cfg: Config, models: Models | None = None, log=print,
     try:
         if resuming:
             payload = ckpt.load_checkpoint(resume_path, map_location=cfg.device)
-            saved_enc = payload.get("config", {}).get("encoders")
-            if saved_enc is not None and saved_enc != _encoders(cfg):
-                raise ValueError(
-                    f"checkpoint encoder mismatch: saved {saved_enc} != cfg {_encoders(cfg)}; "
-                    "rebuild models with the saved encoders before resuming")
+            check_layout(payload.get("config", {}))
             _load_model_state(m, payload["models"])
-            opt_ppo.load_state_dict(payload["optim"]["ppo"])
-            # load_state_dict restores the SAVED param_group hyperparams, which would
-            # pin the launch-time LR for the life of the lineage; the config (and so
-            # the --lr-ppo flag) is authoritative on every resume.
-            for _pg in opt_ppo.param_groups:
-                _pg["lr"] = cfg.lr_ppo
-            if opt_g is not None and "g" in payload["optim"]:
-                opt_g.load_state_dict(payload["optim"]["g"])
-            if opt_p is not None and "p" in payload["optim"]:
-                opt_p.load_state_dict(payload["optim"]["p"])
+            opt_actor.load_state_dict(payload["optim"]["actor"])
+            opt_critic.load_state_dict(payload["optim"]["critic"])
             frozen = copy.deepcopy(m)
             _load_model_state(frozen, payload["frozen"])
-            for _n, net in _present_nets(frozen):
-                net.eval()
-                for p in net.parameters():
-                    p.requires_grad_(False)
+            frozen = _snapshot(frozen)
             done = int(payload["done"])
             frozen_it = int(payload.get("frozen_it", done))
-            handoff_start = int(payload.get("handoff_start", 0))
             elapsed_offset = float(payload.get("elapsed", 0.0))
             _set_rng_state(payload["rng"])
             # Restore league continuity (EMA win-rates + past-self ring). Older
             # checkpoints carry no league keys -> fresh leagues, the old behaviour.
             def _opponent_nets():
-                # Past-self opponents must match the LEARNER's actor/guesser shapes
-                # (head widths + card_dim), or their saved weights won't load. In
-                # bookkeeper/none belief modes there is no guesser to rebuild.
-                actor = MaskedActor(cfg.head_hidden("actor"), cfg.enc_for("actor"),
-                                    cfg.card_dim, in_dim=m.actor.in_dim).to(cfg.device)
-                guesser = None
-                if cfg.has_guesser:
-                    guesser = HandGuesser(cfg.head_hidden("guesser"), cfg.enc_for("guesser"),
-                                          cfg.card_dim).to(cfg.device)
-                return actor, guesser
+                return make_actor(cfg)
             if payload.get("league"):
                 league.load_state_dict(payload["league"], make_nets=_opponent_nets)
             if scen_league is not None and payload.get("scen_league"):
@@ -900,30 +739,18 @@ def train(cfg: Config, models: Models | None = None, log=print,
             log(f"[resume] from {resume_path} at it={done} (elapsed {elapsed_offset / 3600.0:.2f}h, "
                 f"league selves={n_selves})")
         else:
-            w = warmup(m.guesser, m.critic, m.public, cfg, seed=cfg.seed)
+            w = warmup(m.critic, cfg, seed=cfg.seed)
             log(f"[warmup] {w}")
             frozen = _snapshot(m)
 
-        # BC-handoff KL anchor: snapshot the actor AS LOADED (on a resume from a
-        # fishrl.imitate.bc checkpoint this is the teacher clone) before any PPO
-        # update moves it. Frozen for the whole run; the coefficient anneals to zero.
-        teacher_ref = None
-        kl_until = handoff_start + cfg.kl_teacher_iters
-        freeze_until = handoff_start + cfg.freeze_actor_iters
-        if cfg.kl_teacher_coef > 0.0 and cfg.kl_teacher_iters > 0 and done < kl_until:
-            teacher_ref = copy.deepcopy(m.actor)
-            teacher_ref.eval()
-            for p in teacher_ref.parameters():
-                p.requires_grad_(False)
-            log(f"[handoff] KL-to-teacher anchor snapshotted at it={done} "
-                f"(coef={cfg.kl_teacher_coef}, anneal to it={kl_until}"
-                f"{f', handoff_start={handoff_start}' if handoff_start else ''})")
-        if freeze_until > done:
-            log(f"[handoff] actor FROZEN until it={freeze_until} "
-                f"(critic-only warmup{f', handoff_start={handoff_start}' if handoff_start else ''})")
+        def _env():
+            from fishrl.env.aec_env import FishAEC
+            return FishAEC(max_decisions=cfg.max_decisions, text_change_mode=cfg.text_change_mode)
 
-        benv = BeliefAugmentedEnv(m.guesser, mode=cfg.belief_mode,
-                                  max_decisions=cfg.max_decisions)
+        def _scen_env(name):
+            from fishrl.train.scenarios import ScenarioEnv, get_scenario
+            return ScenarioEnv(get_scenario(name), max_decisions=cfg.max_decisions,
+                               text_change_mode=cfg.text_change_mode)
 
         def _split_games() -> tuple:
             """(n_self, n_pool, n_scen) for one iteration -- pure cfg, shared by the
@@ -1104,9 +931,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             _harvest_count(awin[member.kind], gbuf.games, lseat)
                     buf.merge(gbuf)
             else:
-                buf = collect_games(benv, actor_act_fn(m.actor), n_self, seed,
-                                    critic=None, max_decisions=cfg.max_decisions,
-                                    critic_view=cfg.critic_view)
+                buf = collect_games(_env(), actor_act_fn(m.actor), n_self, seed,
+                                    max_decisions=cfg.max_decisions)
                 opp_mix["self"] += n_self                       # mirror self-play games this iter
                 # Mirror seat balance: decided mirror games only (buf holds ONLY the
                 # self-play games at this point). Drift from 0.5 = seat exploitation.
@@ -1123,9 +949,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     member = league.sample(pool_rng)
                     if member is None:                          # empty league -> mirror fallback
                         opp_mix["self"] += 1
-                        gbuf = collect_games(benv, actor_act_fn(m.actor), 1, oseed,
-                                             critic=None, max_decisions=cfg.max_decisions,
-                                             critic_view=cfg.critic_view)
+                        gbuf = collect_games(_env(), actor_act_fn(m.actor), 1, oseed,
+                                             max_decisions=cfg.max_decisions)
                         gwin["mirror_dec"] += sum(1 for w in gbuf.games if w in ("p1", "p2"))
                         gwin["mirror_p1"] += sum(1 for w in gbuf.games if w == "p1")
                         for w, gm in zip(gbuf.games, gbuf.meta):
@@ -1136,15 +961,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
                         buf.merge(gbuf)
                         continue
                     if member.kind == "scenario":               # pool-mode curriculum game:
-                        from fishrl.train.scenarios import ScenarioEnv, get_scenario
                         lseat = "p1"                            # learner is p1, p2 the engine bot
-                        senv = BeliefAugmentedEnv(
-                            m.guesser, mode=cfg.belief_mode,
-                            env=ScenarioEnv(get_scenario(member.name),
-                                            max_decisions=cfg.max_decisions))
-                        gbuf = collect_games(senv, actor_act_fn(m.actor), 1, oseed,
-                                             critic=None, max_decisions=cfg.max_decisions,
-                                             critic_view=cfg.critic_view)
+                        gbuf = collect_games(_scen_env(member.name), actor_act_fn(m.actor), 1,
+                                             oseed, max_decisions=cfg.max_decisions)
                         # scenario accounting, NOT opp_mix: the [league] paren counts and
                         # mix_total stay scenario-free (same telemetry as carve-out mode)
                         scen_mix[member.name] = scen_mix.get(member.name, 0) + 1
@@ -1160,19 +979,16 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     opp_mix["pastself" if member.kind == "self" else member.kind] += 1
                     if member.kind.startswith("heuristic"):     # engine-driven -> learner is p1
                         lseat = "p1"                            # (kind doubles as the ai_profile)
-                        gbuf = collect_heuristic_games(m.guesser, m.actor, 1, oseed,
-                                                       critic=None,
-                                                       belief_mode=cfg.belief_mode,
+                        gbuf = collect_heuristic_games(m.actor, 1, oseed,
                                                        max_decisions=cfg.max_decisions,
                                                        profile=member.kind,
-                                                       critic_view=cfg.critic_view)
+                                                       text_change_mode=cfg.text_change_mode)
                     else:                                       # scripted / past-self, seat-balanced
                         lseat = "p1" if pidx % 2 == 0 else "p2"
-                        gbuf = collect_vs_opponent(m, member, 1, oseed, critic=None,
-                                                   belief_mode=cfg.belief_mode,
+                        gbuf = collect_vs_opponent(m.actor, member, 1, oseed,
                                                    max_decisions=cfg.max_decisions,
                                                    learner_seat=lseat,
-                                                   critic_view=cfg.critic_view)
+                                                   text_change_mode=cfg.text_change_mode)
                     # Update the member's learner win-rate from the recorded game result —
                     # buf.games counts a game even when the learner never got a decision
                     # (losing before your first priority is still a loss; skipping those
@@ -1186,21 +1002,16 @@ def train(cfg: Config, models: Models | None = None, log=print,
                         _harvest_count(awin[member.kind], gbuf.games, lseat)
                     buf.merge(gbuf)
                 # Scenario-seeded games: short, targeted start-states (terminal ±1 reward).
-                # Reuses the self-play collector via a belief-wrapped ScenarioEnv, so the
+                # Reuses the self-play collector via a ScenarioEnv, so the
                 # transitions are identical in shape and merge into the same PPO buffer.
                 if n_scen > 0 and scen_league is not None and scen_league.members():
-                    from fishrl.train.scenarios import ScenarioEnv, get_scenario
                     scn_rng = np.random.default_rng(cfg.seed + 700_000 + done)
                     for sidx in range(n_scen):
                         member = scen_league.sample(scn_rng)    # PFSP over scenarios by difficulty
                         sname = member.name
-                        senv = BeliefAugmentedEnv(
-                            m.guesser, mode=cfg.belief_mode,
-                            env=ScenarioEnv(get_scenario(sname), max_decisions=cfg.max_decisions))
                         sseed = cfg.seed + 300_000 + done * cfg.games_per_iter + sidx * 31
-                        sbuf = collect_games(senv, actor_act_fn(m.actor), 1, sseed,
-                                             critic=None, max_decisions=cfg.max_decisions,
-                                             critic_view=cfg.critic_view)
+                        sbuf = collect_games(_scen_env(sname), actor_act_fn(m.actor), 1, sseed,
+                                             max_decisions=cfg.max_decisions)
                         gwin["scen_games"] += 1
                         gwin["scen_T"] += len(sbuf)       # scenario episode lengths
                         buf.merge(sbuf)
@@ -1216,7 +1027,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             mk = "scen_self" if selfplay_mode(sseed) else "scen_scr"
                             gwin[mk + "_g"] += 1
                             gwin[mk + "_w"] += sbuf.games[-1] == "p1"
-            fill_critic_values(buf, m.critic, view=cfg.critic_view)
+            fill_critic_values(buf, m.critic)
             # Window game telemetry from the merged buffer: how games ended (buf.meta),
             # forced-decision dilution (1-legal-action steps), collect wall-clock.
             gwin["games"] += len(buf.games)
@@ -1252,13 +1063,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
             else:
                 ent = cfg.ent_coef(done)
             t_update = time.perf_counter()
-            freeze = done < freeze_until
-            if cfg.freeze_actor_iters > 0 and done == freeze_until:
-                log(f"[handoff] actor unfrozen at it={done}")
-            kl_now = 0.0
-            if teacher_ref is not None and done < kl_until:
-                kl_now = cfg.kl_teacher_coef * (1.0 - (done - handoff_start) / cfg.kl_teacher_iters)
-            last_pre_est = estimator_metrics(m, batch)   # score BEFORE fitting this batch
+            lr_s = set_lr(opt_actor, opt_critic, cfg, done)
+            last_pre_est = critic_metrics(batch)         # score BEFORE fitting this batch
             cs = last_pre_est.get("_calib_sums")
             if cs:                                       # window by-turn calibration sums
                 calib_turn += np.asarray(cs["turn"])
@@ -1269,25 +1075,16 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 jwin["n"] += js[0]
                 jwin["sum"] += js[1]
                 jwin["hist"] += js[2]
-            ppo_stats = ppo_update(batch, m.actor, m.critic, opt_ppo, cfg, ent, rng_seed=done,
-                                   ref_actor=teacher_ref, kl_ref_coef=kl_now,
-                                   train_actor=not freeze)
-            if m.guesser is not None or (m.public is not None and cfg.train_public):
-                aux_stats = aux_update(batch, m.guesser, m.public, opt_g, opt_p,
-                                       cfg.aux_steps, train_public=cfg.train_public)
-            else:                          # v3: no supervised aux heads exist
-                aux_stats = {"guesser_loss": 0.0, "public_loss": float("nan")}
+            ppo_stats = ppo_update(batch, m.actor, m.critic, opt_actor, opt_critic, cfg, ent,
+                                   it=done)
+            ppo_stats["lr_scale"] = lr_s
             iter_update_s = time.perf_counter() - t_update
             gwin["update_s"] += iter_update_s
-            for k in ("policy_loss", "critic_loss", "entropy", "approx_kl", "clip_frac",
-                      "deckout_aux_loss", "gns_b", "gns_tr_sigma", "gns_g2",
-                      "critic_consist_loss"):
-                acc[k] += ppo_stats.get(k, 0.0)
-            acc["guesser_loss"] += aux_stats["guesser_loss"]
-            acc["public_loss"] += aux_stats["public_loss"]
+            for k in KEYS:
+                v = ppo_stats.get(k, 0.0)
+                acc[k] += v if math.isfinite(v) else 0.0
             win_iters += 1
             win_T += n_buf
-            last_batch = batch
             done += 1
             if checkpoint_path is not None and cfg.tick_every_seconds > 0:
                 sysv = sysstats.latest()
@@ -1297,11 +1094,11 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     "policy_loss": ppo_stats["policy_loss"],
                     "critic_loss": ppo_stats["critic_loss"],
                     "entropy": ppo_stats["entropy"], "approx_kl": ppo_stats["approx_kl"],
-                    **({"kl_teacher": ppo_stats["kl_teacher"]} if kl_now > 0 else {}),
-                    "guesser_loss": aux_stats["guesser_loss"],
-                    "public_loss": aux_stats["public_loss"],
-                    **({"deckout_aux_loss": ppo_stats["deckout_aux_loss"]}
-                       if cfg.critic_view in features.PUBLIC_FAMILY else {}),
+                    "clip_frac": ppo_stats["clip_frac"],
+                    "deckout_aux_loss": ppo_stats["deckout_aux_loss"],
+                    "grad_norm_actor": ppo_stats["grad_norm_actor"],
+                    "grad_norm_critic": ppo_stats["grad_norm_critic"],
+                    "lr_scale": lr_s,
                     "collect_s": round(iter_collect_s, 3), "update_s": round(iter_update_s, 3),
                     # machine utilization at the last sampler beat (%; None = unknown) --
                     # the dashboard's system panel plots these over iteration
@@ -1310,7 +1107,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     "gpu": None if sysv["gpu"] is None else round(sysv["gpu"], 1),
                 }
                 # NaN/inf -> null like the report rows: python's json would emit
-                # BARE NaN (v3's public_loss), which is not JSON — the browser's
+                # BARE NaN, which is not JSON — the browser's
                 # JSON.parse rejects the whole payload and the dashboard header
                 # freezes while python-side consumers parse it fine.
                 ticks.append({k: (None if isinstance(v, float) and not math.isfinite(v)
@@ -1347,11 +1144,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
     return m
 
 
-def policy_callable(models: Models, guesser=None):
-    """Greedy/sampled masked policy for evaluation. The returned env factory wraps
-    FishAEC with the (trained) guesser so eval observations match training."""
-    g = guesser or models.guesser
-
+def policy_callable(models: Models):
+    """Sampled masked policy for evaluation."""
     dev = device_of(models.actor)
 
     def act(obs):
@@ -1360,4 +1154,4 @@ def policy_callable(models: Models, guesser=None):
         with torch.no_grad():
             logp = models.actor.log_probs(x, m)[0]
         return int(torch.multinomial(logp.exp(), 1))     # sample (argmax is degenerate)
-    return act, g
+    return act

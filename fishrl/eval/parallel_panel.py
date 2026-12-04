@@ -23,8 +23,6 @@ import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 
-NETS = ("actor", "critic", "guesser", "public")
-
 # A rolling "best so far" checkpoint, selected by MAXIMIN over the scripted anchors:
 # a panel's score is its LOWEST anchor win-rate (= the wr vs its hardest opponent,
 # in practice the newest testbench heuristic), and best.pt rolls when that minimum
@@ -55,14 +53,12 @@ def _init(cfg_dict: dict, models_state: dict, frozen_state: dict, max_decisions:
 
     torch.set_num_threads(1)
     _apply_affinity(affinity or [])
-    cfg = config_from_checkpoint(cfg_dict)      # full architecture: encoders + head widths + card_dim
-    from fishrl.spaces import masking
-    masking.set_text_change_mode(cfg.text_change_mode)   # evaluate under the trained action space
+    cfg = config_from_checkpoint(cfg_dict, device="cpu")   # full architecture + action space
     m = build_models(cfg)
     _load_model_state(m, models_state)
     frozen = build_models(cfg)
     _load_model_state(frozen, frozen_state)
-    _G.update(m=m, frozen=frozen, ub=cfg.use_belief, md=max_decisions)
+    _G.update(m=m, frozen=frozen, tcm=cfg.text_change_mode, md=max_decisions)
 
 
 def _seed_torch(seed: int) -> None:
@@ -78,7 +74,7 @@ def _task_random(start: int, count: int, seed: int) -> int:
     from fishrl.eval.metrics import winrate_vs_random
     _seed_torch(seed + start)
     v = winrate_vs_random(_G["m"], n_games=count, seed=seed + start,
-                          max_decisions=_G["md"], use_belief=_G["ub"])
+                          max_decisions=_G["md"], text_change_mode=_G["tcm"])
     return round(v * count)
 
 
@@ -86,7 +82,7 @@ def _task_attacker(start: int, count: int, seed: int) -> int:
     from fishrl.eval.metrics import winrate_vs_attacker
     _seed_torch(seed + start)
     v = winrate_vs_attacker(_G["m"], n_games=count, seed=seed + start,
-                            max_decisions=_G["md"], use_belief=_G["ub"])
+                            max_decisions=_G["md"], text_change_mode=_G["tcm"])
     return round(v * count)
 
 
@@ -94,7 +90,7 @@ def _task_heuristic(start: int, count: int, seed: int, profile: str = "heuristic
     from fishrl.eval.metrics import winrate_vs_heuristic
     _seed_torch(seed + start)
     v = winrate_vs_heuristic(_G["m"], n_games=count, seed=seed + start,
-                             max_decisions=_G["md"], use_belief=_G["ub"], profile=profile)
+                             max_decisions=_G["md"], text_change_mode=_G["tcm"], profile=profile)
     return round(v * count)
 
 
@@ -103,18 +99,18 @@ def _task_seat_diag(start: int, count: int, seed: int) -> dict:
     from fishrl.eval.metrics import seat_diag_counts
     _seed_torch(seed + start)
     return seat_diag_counts(_G["m"], n_games=count, seed=seed + start,
-                            max_decisions=_G["md"], use_belief=_G["ub"])
+                            max_decisions=_G["md"], text_change_mode=_G["tcm"])
 
 
 def _task_match(trained_is_p1: bool, count: int, base_seed: int) -> tuple:
     """One orientation of the frozen match: returns (trained_wins, decided_games)."""
     from fishrl.eval.metrics import _match_models
-    m, fz, ub = _G["m"], _G["frozen"], _G["ub"]
+    m, fz = _G["m"], _G["frozen"]
     _seed_torch(base_seed)
     if trained_is_p1:
-        aw, bw = _match_models(m, ub, fz, ub, count, base_seed, _G["md"])
+        aw, bw = _match_models(m, fz, count, base_seed, _G["md"], _G["tcm"])
         return aw, aw + bw
-    aw, bw = _match_models(fz, ub, m, ub, count, base_seed, _G["md"])
+    aw, bw = _match_models(fz, m, count, base_seed, _G["md"], _G["tcm"])
     return bw, aw + bw
 
 

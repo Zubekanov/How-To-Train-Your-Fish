@@ -1,46 +1,46 @@
-"""Self-play rollout collection through the belief-augmented env.
+"""Self-play rollout collection.
 
 One acting function drives BOTH seats (shared policy). Each env step is one
-transition (compound builder sub-steps included — the mask changes per sub-step,
-so each is a distinct masked decision). Features are captured at decision time,
-before the engine mutates the state; the winner label is back-filled per game.
+transition (compound builder sub-steps included -- the mask changes per sub-step,
+so each is a distinct masked decision). Actor and critic observations are captured
+at decision time, before the engine mutates the state; the winner label is
+back-filled per game.
 """
 from __future__ import annotations
+
+import contextlib
 
 import numpy as np
 import torch
 
-from fishrl.data.buffer import RolloutBuffer, Step
-from fishrl.data.features import (
-    GOD_DIM, PUBLIC_FAMILY, bookkeeper_counts, ctx_live, encode_critic_pub, encode_god,
-    opponent_hand_counts, split_live,
-)
+from fishrl.data.buffer import OBS_DTYPE, RolloutBuffer, Step
 from fishrl.models import device_of
-from fishrl.obs import vocab as V
-from fishrl.obs.encoder import OBS_DIM
-from fishrl.train.advantages import SEAT_SIGN
-
-# Shared placeholder for god features when critic_view="public": the god encode is
-# skipped entirely (throughput), but Step.god_feat keeps its shape so the batch
-# stacks unchanged. Read-only by contract (steps only ever np.stack it).
-_ZERO_GOD = np.zeros(GOD_DIM, dtype=np.float32)
-_ZERO_NAMES = np.zeros(V.N_NAMES, dtype=np.float32)   # shared read-only (np.stack copies)
-
-
-def _resolve_belief_mode(belief_mode, guesser, use_belief) -> str:
-    """Back-compat shim: legacy callers pass (guesser, use_belief); v3 callers pass
-    belief_mode explicitly. `None` derives the legacy meaning."""
-    if belief_mode is not None:
-        assert belief_mode in ("guesser", "bookkeeper", "none"), belief_mode
-        return belief_mode
-    return "guesser" if (use_belief and guesser is not None) else "none"
+from fishrl.obs.encoder import encode_critic
 
 
 def _deckout_ended(g) -> bool:
     """Did the game end by drawing from an empty library? (The parity aux head's
     label domain.) Scenario-terminator verdicts leave g.result untouched and are
-    deliberately excluded — the aux learns from real engine deckouts only."""
+    deliberately excluded -- the aux learns from real engine deckouts only."""
     return "empty library" in (g.result.get("reason") or "")
+
+
+class _CriticCache:
+    """Critic observations depend only on the engine state, which is FROZEN across
+    the sub-steps of a compound decision -- except the builder's arrangement mirror
+    in the pending context. Encode once per engine decision while no builder is
+    live; re-encode every sub-step while one is. Reused rows are shared read-only
+    (Steps are only ever stacked)."""
+
+    def __init__(self):
+        self.did = None
+        self.row = None
+
+    def get(self, g, did, builder_live: bool) -> np.ndarray:
+        if builder_live or did != self.did or self.row is None:
+            self.did = did
+            self.row = encode_critic(g).astype(OBS_DTYPE)
+        return self.row
 
 
 def random_act_fn(rng: np.random.Generator):
@@ -100,103 +100,61 @@ def _stamp_game(buf: RolloutBuffer, start: int, winner, truncated: bool = False,
                      "first": first, "turns": turns})
 
 
-def fill_critic_values(buf: RolloutBuffer, critic, batch: int = 8192,
-                       view: str = "god") -> None:
-    """Batched post-collection value pass for the PPO critic.
-
-    The critic is the ONLY value head in the advantage loop (asymmetric actor-critic),
-    but it is FIXED during collection -- it's updated only afterward in `ppo_update`.
-    So computing each step's seat-frame value baseline in one batched forward over the
-    buffered features is numerically identical to the old per-decision batch=1 calls,
-    while lifting the critic forward out of the per-decision hot loop (it was ~14% of
-    collection wall-clock at batch=1). `view` selects the critic's input:
-    "god" (legacy PrivilegedCritic) or "public" (v3 PublicCritic on pub_feat)."""
+def fill_critic_values(buf: RolloutBuffer, critic, batch: int = 2048) -> None:
+    """Batched post-collection value pass. The critic is fixed during collection
+    (updated only in ppo_update), so one batched forward over the buffered critic
+    observations equals per-decision calls, off the collection hot path. Chunks
+    stay small because every row carries 96 tokens through the transformer: at
+    8192 rows one FFN activation alone is ~1.5 GiB."""
     if len(buf) == 0:
         return
     dev = device_of(critic)
-    feat = buf.column("pub" if view in PUBLIC_FAMILY else "god")
-    if view in PUBLIC_FAMILY:
-        # Landmine guard: encode_public is gated by set_public_encoding — if the gate
-        # zeroed it the critic would silently train on nothing. A genuine pub row
-        # always carries a nonzero globals tail (life/20 etc.).
-        assert float(abs(feat[:256]).sum()) > 0.0, \
-            "critic_view='public' but pub features are all-zero — set_public_encoding gate?"
+    feat = buf.column("crit")
     sign = np.where(buf.scalar("seat"), 1.0, -1.0).astype(np.float32)
     out = np.empty(len(buf), dtype=np.float32)
-    with torch.no_grad():
+    amp = (torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda"
+           else contextlib.nullcontext())
+    with torch.no_grad(), amp:
         for i in range(0, len(feat), batch):
-            gt = torch.as_tensor(feat[i:i + batch]).to(dev, dtype=torch.float32)
-            p1 = critic.p1_winprob(gt).cpu().numpy()
+            gt = torch.as_tensor(feat[i:i + batch]).to(dev)
+            p1 = critic.p1_winprob(gt).float().cpu().numpy()
             out[i:i + batch] = sign[i:i + batch] * (2.0 * p1 - 1.0)
     buf.set_values(out)
 
 
-def collect_heuristic_games(guesser, actor, n_games, base_seed, critic=None,
-                            use_belief=True, max_decisions=2000,
-                            stops_mode="default", profile="heuristic",
-                            belief_mode=None, critic_view="god") -> RolloutBuffer:
-    """Collect rollouts where the LEARNING policy (p1) plays the engine's heuristic
-    AI (p2) — the curriculum/pool opponent, in contrast to `collect_games`'
-    shared-policy self-play.
+def _step(seat, obs, action, logp, crit) -> Step:
+    return Step(seat=seat, x_act=obs["observation"].astype(OBS_DTYPE),
+                mask=obs["action_mask"].astype(np.int8, copy=False), action=action,
+                logp=logp, value=0.0, crit=crit)
 
-    The heuristic is the vendored engine AI driven re-entrantly by the engine (the
-    same sandbox path eval uses), so we never choose its actions here: only p1 ever
-    receives a pending. Critically, ONLY p1's transitions are recorded — p2's moves
-    are off-policy (not produced by `actor`) and would corrupt the PPO update if
-    buffered. Every Step matches the self-play shape (belief-augmented obs ⊕ guess,
-    p1-oriented god/public features, opponent-hand-count targets) so the merged
-    buffer trains identically. The opponent always takes the p2 seat (sandbox
-    convention); self-play already supplies the p2-perspective transitions.
-    """
+
+def collect_heuristic_games(actor, n_games, base_seed, critic=None, max_decisions=2000,
+                            stops_mode="default", profile="heuristic",
+                            text_change_mode="guided") -> RolloutBuffer:
+    """Rollouts where the LEARNING policy (p1) plays the engine's heuristic AI (p2).
+
+    The heuristic is the vendored engine AI driven re-entrantly by the engine, so
+    only p1 ever receives a pending and ONLY p1's transitions are recorded (p2's
+    moves are not produced by `actor` and would corrupt the PPO update)."""
     from fishrl.opponents.heuristic import SEAT, HeuristicMatch
 
-    mode = _resolve_belief_mode(belief_mode, guesser, use_belief)
     act = actor_act_fn(actor)
-    dev = device_of(guesser) if mode == "guesser" else None
-    zeros = np.zeros(V.N_NAMES, dtype=np.float32)
     buf = RolloutBuffer()
     for gi in range(n_games):
         match = HeuristicMatch(stops_mode=stops_mode, max_decisions=max_decisions,
-                               profile=profile)
+                               profile=profile, text_change_mode=text_change_mode)
         obs = match.reset(seed=base_seed + gi)
-        prev_guess = zeros.copy()
+        cache = _CriticCache()
         start = len(buf)
         done = False
         guard = 0
         while not done and guard < max_decisions * 6:
             guard += 1
-            persp = obs["observation"]
-            mask = obs["action_mask"]
-            if int(mask.sum()) == 0:                 # not p1's decision / terminal — stop
+            if int(obs["action_mask"].sum()) == 0:      # not p1's decision / terminal
                 break
-            g = match.g
-            # g is the decision-time state (p2 already resolved by the engine). god/public
-            # are p1-oriented like the self-play path; recomputed per decision (the pool is
-            # a minority of games, so the self-play decision_id dedupe isn't worth the coupling).
-            god = encode_god(g) if critic_view == "god" else _ZERO_GOD
-            pub = encode_critic_pub(g)
-            if mode == "guesser":
-                with torch.no_grad():
-                    guess = guesser(
-                        torch.as_tensor(persp, dtype=torch.float32).unsqueeze(0).to(dev),
-                        torch.as_tensor(prev_guess, dtype=torch.float32).unsqueeze(0).to(dev),
-                    ).squeeze(0).cpu().numpy().astype(np.float32)
-            elif mode == "bookkeeper":
-                guess = bookkeeper_counts(g, SEAT)
-            else:
-                guess = zeros.copy()
-            x_act = np.concatenate([persp, guess]).astype(np.float32, copy=False)
-            action, logp = act({"observation": x_act, "action_mask": mask})
-            buf.add(Step(
-                seat=SEAT, x_act=x_act,
-                mask=mask.astype(np.int8, copy=False), action=action, logp=logp,
-                value=0.0, god_feat=god, pub_feat=pub,
-                guess_in=prev_guess.astype(np.float32, copy=False),   # the guesser's INPUT (carried prev)
-                cnt_target=(_ZERO_NAMES if mode == "bookkeeper"
-                            else opponent_hand_counts(g, SEAT)),
-            ))
-            if mode == "guesser":                 # the carried belief is the GUESSER's input;
-                prev_guess = guess                # bookkeeper/none keep the zero slot
+            crit = cache.get(match.g, match._decisions, match._builder is not None)
+            action, logp = act(obs)
+            buf.add(_step(SEAT, obs, action, logp, crit))
             obs, _reward, done, _info = match.step(action)
         winner = match.g.result.get("winner")
         _stamp_game(buf, start, winner,
@@ -204,73 +162,41 @@ def collect_heuristic_games(guesser, actor, n_games, base_seed, critic=None,
                     deckout=_deckout_ended(match.g),
                     first=match.g.first_player, turns=int(match.g.turn_number))
     if critic is not None:
-        fill_critic_values(buf, critic, view=critic_view)
+        fill_critic_values(buf, critic)
     return buf
 
 
-def _belief_guess(guesser, persp, prev, dev):
-    """One guesser forward: opponent-hand belief from a seat's perspective ⊕ its
-    carried previous guess. Returns the new guess (float32[N_NAMES])."""
-    with torch.no_grad():
-        return guesser(
-            torch.as_tensor(persp, dtype=torch.float32).unsqueeze(0).to(dev),
-            torch.as_tensor(prev, dtype=torch.float32).unsqueeze(0).to(dev),
-        ).squeeze(0).cpu().numpy().astype(np.float32)
+def collect_vs_opponent(learner_actor, opponent, n_games, base_seed, critic=None,
+                        max_decisions=2000, learner_seat=None,
+                        text_change_mode="guided") -> RolloutBuffer:
+    """Rollouts where the LEARNER plays a fixed pool ``opponent`` through the two-seat
+    env, recording ONLY the learner's transitions. Seat-balanced: the learner plays p1
+    on even games and p2 on odd games unless `learner_seat` pins it.
 
-
-def collect_vs_opponent(learner, opponent, n_games, base_seed, critic=None,
-                        use_belief=True, max_decisions=2000,
-                        learner_seat=None, belief_mode=None,
-                        critic_view="god") -> RolloutBuffer:
-    """Collect rollouts where the LEARNER plays a fixed pool ``opponent`` through the
-    two-seat AEC env, recording ONLY the learner's transitions (the opponent is
-    off-policy and must never enter the PPO buffer). Seat-balanced: the learner plays
-    p1 on even games and p2 on odd games, cancelling first-player bias in the data.
-
-    ``opponent`` is a PFSP league member with ``kind`` in {"random", "attacker",
-    "self"}; the engine "heuristic" is driven by ``collect_heuristic_games`` instead
-    (the engine resolves it on p2, so it can't take an arbitrary seat here). A "self"
-    opponent acts through ITS OWN frozen actor+guesser (its own belief channel).
-
-    Every recorded Step matches the self-play shape (belief-augmented obs ⊕ guess,
-    p1-oriented god/public features, opponent-hand-count targets) so the merged
-    buffer trains identically to mirror self-play.
-    """
+    ``opponent.kind`` is "random", "attacker" or "self" (a frozen past self acting
+    through ``opponent.models.actor``); engine heuristics go through
+    ``collect_heuristic_games`` (the engine resolves them on p2)."""
     from fishrl.env.aec_env import FishAEC
 
     kind = opponent.kind
     if kind.startswith("heuristic"):
         raise ValueError("heuristic opponents (any version) are collected via "
                          "collect_heuristic_games, not collect_vs_opponent")
-    mode = _resolve_belief_mode(belief_mode, getattr(learner, "guesser", None), use_belief)
-    learn_act = actor_act_fn(learner.actor)
-    ldev = device_of(learner.guesser) if mode == "guesser" else None
-    zeros = np.zeros(V.N_NAMES, dtype=np.float32)
-
+    learn_act = actor_act_fn(learner_actor)
     rng = np.random.default_rng(base_seed)
-    opp_actor = opp_guesser = opp_dev = None
-    attacker_action = None
+    opp_act = attacker_action = None
     if kind == "self":
-        # A frozen self acts through its own belief channel. In guesser mode that is
-        # its own frozen guesser; in bookkeeper mode the channel is the same pure
-        # state function the learner uses (nothing to freeze).
-        opp_actor = opponent.models.actor
-        opp_guesser = getattr(opponent.models, "guesser", None)
-        opp_dev = device_of(opp_guesser if mode == "guesser" and opp_guesser is not None
-                            else opp_actor)
+        opp_act = actor_act_fn(opponent.models.actor)
     elif kind == "attacker":
         from fishrl.opponents.attacker import attacker_action
 
     buf = RolloutBuffer()
     for gi in range(n_games):
-        # Seat-balance across games unless the caller pins a seat (single-game pool calls
-        # alternate the seat themselves so the parity isn't always p1).
         lseat = learner_seat or ("p1" if gi % 2 == 0 else "p2")
-        env = FishAEC(max_decisions=max_decisions)
+        env = FishAEC(max_decisions=max_decisions, text_change_mode=text_change_mode)
         env.reset(seed=base_seed + gi)
-        prev = {"p1": zeros.copy(), "p2": zeros.copy()}   # per-seat belief carry
+        cache = _CriticCache()
         start = len(buf)
-        cache_id = cache_god = cache_pub = None
         guard = 0
         while env.agents and guard < max_decisions * 6:
             guard += 1
@@ -278,118 +204,54 @@ def collect_vs_opponent(learner, opponent, n_games, base_seed, critic=None,
             if env.terminations[seat] or env.truncations[seat]:
                 env.step(None)
                 continue
-            base = env.observe(seat)
-            mask = base["action_mask"]
-            persp = base["observation"]
+            obs = env.observe(seat)
+            mask = obs["action_mask"]
             if seat == lseat:
-                g = env.g
-                did = env.decision_id
-                # split_live/ctx_live: pendings whose context changes WITHIN one
-                # decision_id (the builder mirrors its arrangement), so the
-                # compound-substep dedupe must re-encode those rows.
-                if did != cache_id or split_live(g) or ctx_live(g):   # advanced -> fresh encode
-                    cache_id = did
-                    cache_god = encode_god(g) if critic_view == "god" else _ZERO_GOD
-                    cache_pub = encode_critic_pub(g)
-                    god, pub = cache_god, cache_pub
-                else:                                      # frozen state (compound sub-step)
-                    god, pub = cache_god.copy(), cache_pub.copy()
-                prev_in = prev[seat]
-                if mode == "guesser":
-                    guess = _belief_guess(learner.guesser, persp, prev_in, ldev)
-                    prev[seat] = guess
-                elif mode == "bookkeeper":
-                    guess = bookkeeper_counts(g, seat)
-                else:
-                    guess = zeros.copy()
-                x_act = np.concatenate([persp, guess]).astype(np.float32, copy=False)
-                action, logp = learn_act({"observation": x_act, "action_mask": mask})
-                buf.add(Step(
-                    seat=seat, x_act=x_act,
-                    mask=mask.astype(np.int8, copy=False), action=action, logp=logp,
-                    value=0.0, god_feat=god, pub_feat=pub,
-                    guess_in=prev_in.astype(np.float32, copy=False),   # the guesser's INPUT (carried prev)
-                    cnt_target=(_ZERO_NAMES if mode == "bookkeeper"
-                                else opponent_hand_counts(g, seat)),
-                ))
+                crit = cache.get(env.g, env.decision_id, env._builder is not None)
+                action, logp = learn_act(obs)
+                buf.add(_step(seat, obs, action, logp, crit))
             elif kind == "random":
                 action = int(rng.choice(np.flatnonzero(mask)))
             elif kind == "attacker":
                 action = attacker_action(env.g, seat, mask, rng)
-            else:                                          # "self": frozen policy + own belief
-                if mode == "guesser" and opp_guesser is not None:
-                    guess = _belief_guess(opp_guesser, persp, prev[seat], opp_dev)
-                    prev[seat] = guess
-                elif mode == "bookkeeper":
-                    guess = bookkeeper_counts(env.g, seat)
-                else:
-                    guess = zeros
-                ox = torch.as_tensor(np.concatenate([persp, guess]), dtype=torch.float32).unsqueeze(0).to(opp_dev)
-                om = torch.as_tensor(mask, dtype=torch.float32).unsqueeze(0).to(opp_dev)
-                with torch.no_grad():
-                    action = int(torch.multinomial(opp_actor.log_probs(ox, om)[0].exp(), 1))
+            else:                                          # "self": frozen past policy
+                action, _ = opp_act(obs)
             env.step(action)
-        # env.winner, NOT g.result: a game ended by a terminal override (scenario)
-        # records its verdict only on the env — g.result stays "ongoing" and would
-        # mislabel a decided game as winner=None.
+        # env.winner, NOT g.result: a scenario terminator records its verdict only
+        # on the env -- g.result stays "ongoing" and would mislabel a decided game.
         winner = env.winner
         _stamp_game(buf, start, winner,
                     truncated=winner is None and env.g.result.get("status") == "ongoing",
                     deckout=_deckout_ended(env.g),
                     first=env.g.first_player, turns=int(env.g.turn_number))
     if critic is not None:
-        fill_critic_values(buf, critic, view=critic_view)
+        fill_critic_values(buf, critic)
     return buf
 
 
-def collect_games(belief_env, act_fn, n_games, base_seed, critic=None,
-                  max_decisions=2000, critic_view="god") -> RolloutBuffer:
+def collect_games(env, act_fn, n_games, base_seed, critic=None,
+                  max_decisions=2000) -> RolloutBuffer:
+    """Shared-policy self-play on `env` (a FishAEC or ScenarioEnv): every surfacing
+    seat acts through `act_fn` and every transition is recorded."""
     buf = RolloutBuffer()
     for gi in range(n_games):
-        belief_env.reset(seed=base_seed + gi)
+        env.reset(seed=base_seed + gi)
+        cache = _CriticCache()
         start = len(buf)
-        # god/public features depend only on `g`, which is FROZEN across the sub-steps of
-        # a compound decision -> encode once per distinct engine state (keyed on the env's
-        # decision_id) and reuse across sub-steps. A reused vector is copied so each Step
-        # owns an independent array (defensive; they're only ever read via np.stack today).
-        cache_id, cache_god, cache_pub = None, None, None
-        for agent in belief_env.agent_iter(max_iter=max_decisions * 6):
-            if belief_env.terminations[agent] or belief_env.truncations[agent]:
-                belief_env.step(None)
+        for agent in env.agent_iter(max_iter=max_decisions * 6):
+            if env.terminations[agent] or env.truncations[agent]:
+                env.step(None)
                 continue
-            obs = belief_env.observe(agent)
-            x = obs["observation"]
-            g = belief_env.g
-            did = belief_env.decision_id
-            # split_live/ctx_live: pending context mutates within a decision_id (see above)
-            if did != cache_id or split_live(g) or ctx_live(g):   # advanced -> fresh encode
-                cache_id = did
-                cache_god = encode_god(g) if critic_view == "god" else _ZERO_GOD
-                cache_pub = encode_critic_pub(g)
-                god, pub = cache_god, cache_pub
-            else:                                     # same frozen state (compound sub-step)
-                god, pub = cache_god.copy(), cache_pub.copy()
+            obs = env.observe(agent)
+            crit = cache.get(env.g, env.decision_id, env._builder is not None)
             action, logp = act_fn(obs)
-            # x / mask are fresh arrays every observe and last_prev is reassigned (never
-            # mutated in place), so copy=False astypes assert dtype without the defensive
-            # copies. cnt_target is the GUESSER's supervised target -- in bookkeeper mode
-            # there is no guesser and aux_update is skipped, so buffer a shared zero.
-            buf.add(Step(
-                seat=agent, x_act=x.astype(np.float32, copy=False),
-                mask=obs["action_mask"].astype(np.int8, copy=False), action=action, logp=logp,
-                value=0.0, god_feat=god, pub_feat=pub,
-                # the guesser's INPUT at this observe (the seat's carried previous
-                # guess) — its output is x[OBS_DIM:], already inside x_act
-                guess_in=belief_env.last_prev[agent].astype(np.float32, copy=False),
-                cnt_target=(_ZERO_NAMES if belief_env.mode == "bookkeeper"
-                            else opponent_hand_counts(g, agent)),
-            ))
-            belief_env.step(action)
-        winner = belief_env.winner            # scenario terminator result, or engine winner
+            buf.add(_step(agent, obs, action, logp, crit))
+            env.step(action)
+        winner = env.winner            # scenario terminator result, or engine winner
         _stamp_game(buf, start, winner,
-                    truncated=winner is None and belief_env.g.result.get("status") == "ongoing",
-                    deckout=_deckout_ended(belief_env.g),
-                    first=belief_env.g.first_player, turns=int(belief_env.g.turn_number))
+                    truncated=winner is None and env.g.result.get("status") == "ongoing",
+                    deckout=_deckout_ended(env.g),
+                    first=env.g.first_player, turns=int(env.g.turn_number))
     if critic is not None:
-        fill_critic_values(buf, critic, view=critic_view)  # batched, off the hot path
+        fill_critic_values(buf, critic)  # batched, off the hot path
     return buf

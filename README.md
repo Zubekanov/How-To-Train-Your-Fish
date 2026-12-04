@@ -18,6 +18,8 @@ Three properties make the game a hard learning problem rather than a toy:
 
 Scale of the final (v3) lineage: **54.6M games, 12.6B decisions, 346.95 h** of training, iterations 0 → 204,225, the last ~14 days on a rented RTX 4090 at 103–181k games per hour. Two earlier lineages, v1 (622 h) and v2 (382 h), preceded it on local hardware. The release agent is `checkpoints-v3/best.pt` at iteration 196,263.
 
+> **The code is now v4.** This writeup and its figures describe the v3 agent. v4 replaces the observation and model with a card-token transformer backbone and pointer action heads, and starts a fresh lineage: see [`docs/DESIGN.md`](docs/DESIGN.md) Part 6, and [`docs/RUNNING.md`](docs/RUNNING.md) to run it.
+
 **Figures**
 
 1. [Training history](#1-training-history) — three lineages on a calendar, plus v3 by iteration

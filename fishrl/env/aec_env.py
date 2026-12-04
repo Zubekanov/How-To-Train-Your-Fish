@@ -19,16 +19,20 @@ from fishrl.env.driver import STOPS_MODES, is_terminal, terminal_winner
 from fishrl.obs.encoder import OBS_DIM, encode_observation
 from fishrl.spaces import action_space as A
 from fishrl.spaces.compound import COMPOUND_TYPES, CompoundBuilder
-from fishrl.spaces.masking import atomic_mask
+from fishrl.spaces.masking import TEXT_CHANGE_MODES, atomic_mask
 
 
 class FishAEC(AECEnv):
     metadata = {"render_modes": [], "name": "forgetful_fish_v0", "is_parallelizable": False}
 
-    def __init__(self, stops_mode: str = "default", max_decisions: int = 4000):
+    def __init__(self, stops_mode: str = "default", max_decisions: int = 4000,
+                 text_change_mode: str = "guided"):
         super().__init__()
         if stops_mode not in STOPS_MODES:
             raise ValueError(f"stops_mode must be one of {tuple(STOPS_MODES)}")
+        if text_change_mode not in TEXT_CHANGE_MODES:
+            raise ValueError(f"text_change_mode must be one of {TEXT_CHANGE_MODES}")
+        self.text_change_mode = text_change_mode
         self.possible_agents = ["p1", "p2"]
         self.stops_mode = stops_mode
         self.max_decisions = max_decisions
@@ -95,9 +99,8 @@ class FishAEC(AECEnv):
 
     # ── observation ──────────────────────────────────────────────────────────
     def observe(self, agent, out=None):
-        """`out`, when given, is a zeroed float32 buffer whose first OBS_DIM entries the
-        encode fills in place (see encode_observation) -- lets the belief wrapper compose
-        obs+belief without a concatenate+copy. The mask is fresh from every source
+        """`out`, when given, is a zeroed float32 OBS_DIM buffer the encode fills in
+        place (see encode_observation). The mask is fresh from every source
         (atomic_mask / builder.mask / zeros all allocate), so copy=False only asserts
         the dtype instead of paying a defensive copy."""
         acting = agent == self.agent_selection and not self.terminations[agent]
@@ -109,7 +112,7 @@ class FishAEC(AECEnv):
     def _current_mask(self) -> np.ndarray:
         if self._builder is not None:
             return self._builder.mask()
-        return atomic_mask(self.g, self.agent_selection)
+        return atomic_mask(self.g, self.agent_selection, self.text_change_mode)
 
     # ── scenario hook ────────────────────────────────────────────────────────
     def _terminal_override(self):
@@ -161,7 +164,7 @@ class FishAEC(AECEnv):
                 # gating ever lets a payment strand, abort it transparently here — the
                 # agent never sees a cancel action, so this is not a reversible stall
                 # lever. Mirrors the empty-builder autofinalize above.
-                if pend.type == "pay" and int(atomic_mask(g, pend.player).sum()) == 0:
+                if pend.type == "pay" and int(atomic_mask(g, pend.player, self.text_change_mode).sum()) == 0:
                     import os
                     if os.environ.get("FISH_DEBUG_STRAND"):
                         print(f"[STRAND] aborting empty-mask payment: ctx={pend.context}",

@@ -33,6 +33,7 @@ from fishrl.forgetful_fish.state import (
     _is_land, current_view, land_mana_color,
 )
 from fishrl.spaces import action_space as A
+from fishrl.spaces.candidates import single_list
 
 # ── memoized text-pure engine helpers ────────────────────────────────────────────
 # `land_mana_color` (regex over type_line/oracle_text) and `_is_land` (str.lower +
@@ -61,8 +62,8 @@ def _is_land_tl(tl) -> bool:
         _IS_LAND_CACHE[tl] = v
     return v
 
-# ── choose_text_change action-space treatment (Config.text_change_mode) ──────────
-# "full"   -- the legacy 25-way from->to block (minus the no-op diagonal).
+# ── choose_text_change action-space treatment ────────────────────────────────────
+# "full"   -- the 25-way from->to block (minus the no-op diagonal).
 # "guided" -- {EFFECT, NO-OP}: the type actually written on the targeted card ->
 #             a type absent from the target's controller's permanents, plus one
 #             provably-inert pair (decline). Collapses a 5x5 space the policy had
@@ -70,20 +71,14 @@ def _is_land_tl(tl) -> bool:
 #             the game semantics actually offer.
 # "auto"   -- {EFFECT} alone: a forced decision the collector's single-legal-action
 #             fast path plays with no policy forward (auto-resolve).
-# Process-global, set once from Config at trainer/worker/panel init (the
-# features.set_public_encoding pattern). Guided masking only ever SHRINKS the legal
-# set; on any state it cannot analyse it falls back to the full mask.
-_TEXT_CHANGE_MODE = "full"
+# Guided masking only ever SHRINKS the legal set; on any state it cannot analyse
+# it falls back to the full mask. The mode is an argument (the env owns it), not
+# process state.
+TEXT_CHANGE_MODES = ("full", "guided", "auto")
 _BASIC_WORD = {b: re.compile(rf"\b{b}\b") for b in A.BASICS}
 
 
-def set_text_change_mode(mode: str) -> None:
-    global _TEXT_CHANGE_MODE
-    assert mode in ("full", "guided", "auto"), mode
-    _TEXT_CHANGE_MODE = mode
-
-
-def atomic_mask(g, viewer: str) -> np.ndarray:
+def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
     """Length-N 0/1 legality mask for the current atomic pending decision."""
     m = np.zeros(A.N, dtype=np.int8)
     pend = g.pending
@@ -106,23 +101,17 @@ def atomic_mask(g, viewer: str) -> np.ndarray:
         m[A.aid("FOF_CHOOSE", 0)] = 1
         m[A.aid("FOF_CHOOSE", 1)] = 1
     elif t == "choose_text_change":
-        _text_change_mask(g, ctx, m)
+        _text_change_mask(g, ctx, m, text_change_mode)
     elif t == "choose_targets":
-        legal = ctx.get("legal", [])
-        for k in range(min(len(legal), A.PICK_K)):
-            m[A.aid("PICK_SINGLE", k)] = 1
         # NB: no TARGET_CANCEL — targets are mandatory and chosen before paying, so
         # cancelling would be a free, reversible abort of the cast.
+        _single_pick_mask(single_list(g, pend), m, allow_none=False)
     elif t == "choose_graveyard":
-        _single_pick_mask(pick_list(g, t, ctx), m, allow_none=ctx.get("may", True))
-    elif t == "search_library":
-        _single_pick_mask(pick_list(g, t, ctx), m, allow_none=True)
-    elif t == "put_from_hand":
-        _single_pick_mask(ctx.get("eligible", []), m, allow_none=True)
-    elif t == "name_card":
-        _single_pick_mask(ctx.get("names", []), m, allow_none=False)
-    elif t == "order_triggers":
-        _single_pick_mask(ctx.get("triggers", []), m, allow_none=False)
+        _single_pick_mask(single_list(g, pend), m, allow_none=ctx.get("may", True))
+    elif t in ("search_library", "put_from_hand"):
+        _single_pick_mask(single_list(g, pend), m, allow_none=True)
+    elif t in ("name_card", "order_triggers"):
+        _single_pick_mask(single_list(g, pend), m, allow_none=False)
     return m
 
 
@@ -131,30 +120,6 @@ def _single_pick_mask(items, m, *, allow_none: bool) -> None:
         m[A.aid("PICK_SINGLE", k)] = 1
     if allow_none:
         m[A.aid("PICK_NONE")] = 1
-
-
-def pick_list(g, ptype: str, ctx: dict) -> list:
-    """The ordered candidate list a PICK_SINGLE index resolves against. Shared by
-    the mask (here) and `apply.py` so the contract cannot drift.
-
-    With the obs_ctx pack on (2026-08-26 observability audit), `search_library`
-    and `choose_graveyard` eligibles are NAME-SORTED: the engine's order was
-    library/graveyard order — unencoded and therefore blind for searches (the
-    perspective view shows only the top-8 library rows), and desynced from the
-    value-first encoded graveyard rows at gy>32. Name order gives every index a
-    stable meaning the net can decode from its eligible/graveyard name counts.
-    The SET is unchanged, so 'every unmasked action is accepted' holds; ties
-    (same-name copies) keep engine order — copies are interchangeable. Legacy
-    era (flag off) keeps the raw engine order."""
-    items = list(ctx.get("eligible", []))
-    if ptype in ("search_library", "choose_graveyard"):
-        from fishrl.data.features import ctx_block_on
-        if ctx_block_on():
-            obj = g.objects
-            order = sorted(range(len(items)),
-                           key=lambda k: ((obj[items[k]].name if items[k] in obj else "~"), k))
-            return [items[k] for k in order]
-    return items
 
 
 def _full_text_change_mask(ctx: dict, m) -> None:
@@ -223,12 +188,12 @@ def _guided_text_change(g, ctx: dict):
     return effect, noop
 
 
-def _text_change_mask(g, ctx: dict, m) -> None:
-    if _TEXT_CHANGE_MODE != "full":
+def _text_change_mask(g, ctx: dict, m, mode: str) -> None:
+    if mode != "full":
         effect, noop = _guided_text_change(g, ctx)
         if effect is not None:
             m[effect] = 1
-            if _TEXT_CHANGE_MODE == "guided" and noop is not None:
+            if mode == "guided" and noop is not None:
                 m[noop] = 1
             return                              # guided/auto: the reduced set
     _full_text_change_mask(ctx, m)              # legacy, and the guided fallback

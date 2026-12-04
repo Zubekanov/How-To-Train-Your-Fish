@@ -11,14 +11,17 @@
  *   - the cache dict and the miss-path builder are the PYTHON objects, passed in
  *     via setup(); this module never inserts into the cache (_build_row is the
  *     only writer), so C and Python paths cannot diverge on cache content;
- *   - key tuples are built element-for-element like the Python expression
- *       (name, type_line, oracle_text, text_variant(o) if o.text_changes else None,
+ *   - key tuples are built element-for-element like encoder._row_key:
+ *       (name, type_line, oracle_text, text_bits(o) if o.text_changes else None,
  *        power, toughness, damage_marked, sum(counters.values()) if counters else 0,
- *        bool(tapped), bool(entered_this_turn), controller == viewer)
- *     with text_variant / the counters sum delegated to the passed-in Python
+ *        bool(tapped), bool(entered_this_turn), controller == viewer,
+ *        bool(phased_out))
+ *     with text_bits / the counters sum delegated to the passed-in Python
  *     callables (both rare paths), so hashes/equality match Python-built keys;
  *   - `rows` must be a C-contiguous float32 buffer of CARD_F-wide rows, zeroed in
  *     the slots this call fills; a None obj encodes the hidden slot (row[N_NAMES]=1).
+ *     Cached rows are full CARD_F rows whose per-token fields are zero, so the
+ *     memcpy leaves those for the encoder's post-pass to write.
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -26,7 +29,7 @@
 
 static PyObject *g_cache = NULL;        /* fishrl.obs.encoder._ROW_CACHE (dict)   */
 static PyObject *g_build_row = NULL;    /* fishrl.obs.encoder._build_row          */
-static PyObject *g_text_variant = NULL; /* forgetful_fish.state.text_variant      */
+static PyObject *g_text_bits = NULL;    /* fishrl.obs.encoder.text_bits           */
 static PyObject *g_sum_values = NULL;   /* lambda-equivalent: sum(d.values())     */
 static Py_ssize_t g_card_f = 0;
 static Py_ssize_t g_n_names = 0;
@@ -34,32 +37,33 @@ static Py_ssize_t g_n_names = 0;
 /* interned attribute names */
 static PyObject *s_name, *s_type_line, *s_oracle_text, *s_text_changes,
     *s_power, *s_toughness, *s_damage_marked, *s_counters,
-    *s_tapped, *s_entered_this_turn, *s_controller;
+    *s_tapped, *s_entered_this_turn, *s_controller, *s_phased_out;
 
 static PyObject *
 fastenc_setup(PyObject *self, PyObject *args)
 {
-    PyObject *cache, *build_row, *text_variant, *sum_values;
+    PyObject *cache, *build_row, *text_bits, *sum_values;
     Py_ssize_t card_f, n_names;
     if (!PyArg_ParseTuple(args, "O!OOOnn", &PyDict_Type, &cache, &build_row,
-                          &text_variant, &sum_values, &card_f, &n_names))
+                          &text_bits, &sum_values, &card_f, &n_names))
         return NULL;
     Py_XSETREF(g_cache, Py_NewRef(cache));
     Py_XSETREF(g_build_row, Py_NewRef(build_row));
-    Py_XSETREF(g_text_variant, Py_NewRef(text_variant));
+    Py_XSETREF(g_text_bits, Py_NewRef(text_bits));
     Py_XSETREF(g_sum_values, Py_NewRef(sum_values));
     g_card_f = card_f;
     g_n_names = n_names;
     Py_RETURN_NONE;
 }
 
-/* Build the 11-element key tuple for `o` (new ref), or NULL on error. */
+/* Build the 12-element key tuple for `o` (new ref), or NULL on error. */
 static PyObject *
 row_key(PyObject *o, PyObject *viewer)
 {
     PyObject *name = NULL, *tl = NULL, *ot = NULL, *chg = NULL, *tv = NULL;
     PyObject *power = NULL, *tough = NULL, *dmg = NULL, *cnt = NULL, *csum = NULL;
     PyObject *tapped = NULL, *entered = NULL, *ctrl = NULL, *ctrl_eq = NULL;
+    PyObject *phased = NULL;
     PyObject *key = NULL;
     int truth;
 
@@ -67,12 +71,12 @@ row_key(PyObject *o, PyObject *viewer)
     if (!(tl = PyObject_GetAttr(o, s_type_line))) goto done;
     if (!(ot = PyObject_GetAttr(o, s_oracle_text))) goto done;
 
-    /* tv = text_variant(o) if o.text_changes else None  (text changes are rare) */
+    /* tv = text_bits(o) if o.text_changes else None  (text changes are rare) */
     if (!(chg = PyObject_GetAttr(o, s_text_changes))) goto done;
     truth = PyObject_IsTrue(chg);
     if (truth < 0) goto done;
     if (truth) {
-        if (!(tv = PyObject_CallOneArg(g_text_variant, o))) goto done;
+        if (!(tv = PyObject_CallOneArg(g_text_bits, o))) goto done;
     } else {
         tv = Py_NewRef(Py_None);
     }
@@ -105,13 +109,18 @@ row_key(PyObject *o, PyObject *viewer)
     if (!(ctrl = PyObject_GetAttr(o, s_controller))) goto done;
     if (!(ctrl_eq = PyObject_RichCompare(ctrl, viewer, Py_EQ))) goto done;
 
-    key = PyTuple_Pack(11, name, tl, ot, tv, power, tough, dmg, csum,
-                       tapped, entered, ctrl_eq);
+    if (!(phased = PyObject_GetAttr(o, s_phased_out))) goto done;
+    truth = PyObject_IsTrue(phased);
+    if (truth < 0) goto done;
+    Py_SETREF(phased, Py_NewRef(truth ? Py_True : Py_False));
+
+    key = PyTuple_Pack(12, name, tl, ot, tv, power, tough, dmg, csum,
+                       tapped, entered, ctrl_eq, phased);
 done:
     Py_XDECREF(name); Py_XDECREF(tl); Py_XDECREF(ot); Py_XDECREF(chg);
     Py_XDECREF(tv); Py_XDECREF(power); Py_XDECREF(tough); Py_XDECREF(dmg);
     Py_XDECREF(cnt); Py_XDECREF(csum); Py_XDECREF(tapped); Py_XDECREF(entered);
-    Py_XDECREF(ctrl); Py_XDECREF(ctrl_eq);
+    Py_XDECREF(ctrl); Py_XDECREF(ctrl_eq); Py_XDECREF(phased);
     return key;
 }
 
@@ -208,7 +217,7 @@ fail:
 
 static PyMethodDef fastenc_methods[] = {
     {"setup", fastenc_setup, METH_VARARGS,
-     "setup(row_cache, build_row, text_variant, sum_values, card_f, n_names)"},
+     "setup(row_cache, build_row, text_bits, sum_values, card_f, n_names)"},
     {"fill_zone", fastenc_fill_zone, METH_VARARGS,
      "fill_zone(rows, base, objs, n, viewer) -> next base"},
     {NULL, NULL, 0, NULL},
@@ -234,6 +243,7 @@ PyInit__fastenc(void)
     INTERN(s_tapped, "tapped");
     INTERN(s_entered_this_turn, "entered_this_turn");
     INTERN(s_controller, "controller");
+    INTERN(s_phased_out, "phased_out");
 #undef INTERN
     return PyModule_Create(&fastenc_module);
 }

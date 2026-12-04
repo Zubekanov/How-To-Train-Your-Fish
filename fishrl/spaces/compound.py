@@ -18,12 +18,11 @@ from __future__ import annotations
 import numpy as np
 
 from fishrl.forgetful_fish import engine as E
+from fishrl.forgetful_fish.state import PendingDecision
 from fishrl.spaces import action_space as A
+from fishrl.spaces.candidates import COMPOUND_TYPES as _COMPOUND_TYPES, compound_lists
 
-COMPOUND_TYPES = {
-    "scry", "reorder", "putback", "bottom", "discard",
-    "declare_attackers", "declare_blockers", "fof_split",
-}
+COMPOUND_TYPES = set(_COMPOUND_TYPES)
 
 
 class CompoundBuilder:
@@ -36,20 +35,13 @@ class CompoundBuilder:
         # count of cards the agent must place (slots for putback, count otherwise)
         self.count = int(ctx.get("slots") or ctx.get("count") or 0)
 
-        # Resolve the working item-id list(s) for this decision.
-        if ptype in ("scry", "reorder"):
-            self.items = [c["instance_id"] for c in ctx.get("cards", [])]
-        elif ptype in ("putback", "bottom", "discard"):
-            self.items = list(g.players[player].hand)
-        elif ptype == "declare_attackers":
-            self.items = list(ctx.get("eligible", []))
-        elif ptype == "declare_blockers":
-            self.attackers = list(ctx.get("attackers", []))
-            self.items = list(ctx.get("eligible", []))   # candidate blockers
-        elif ptype == "fof_split":
-            self.items = list(ctx.get("revealed", []))
-        else:  # pragma: no cover - guarded by COMPOUND_TYPES
+        if ptype not in COMPOUND_TYPES:  # pragma: no cover - guarded by the env
             raise ValueError(f"not a compound decision: {ptype}")
+        # The working item lists come from the shared candidate contract
+        # (spaces/candidates.py) -- the encoder's pointer block reads the same lists.
+        self.items, b_items = compound_lists(g, PendingDecision(ptype, player, ctx))
+        if ptype == "declare_blockers":
+            self.attackers = b_items
 
         # builder accumulators
         self.top: list[str] = []          # scry
@@ -105,11 +97,11 @@ class CompoundBuilder:
                     m[A.aid("PICK_B", i)] = 1   # pile 2
         return m
 
-    def _mirror(self, g, *, a=None, b=None, last=None, focus=None) -> None:
+    def _mirror(self, g, *, a=None, b=None, last=None, focus=None, blocks=None) -> None:
         """Mirror the in-progress arrangement into the pending context so the
-        feature encoders can see it (Config.obs_ctx; the fof_split pending has
-        its own mirror below via the engine's update_fof_split). Env-owned keys
-        the engine never reads; cheap plain-list writes."""
+        observation encoders can see it (the fof_split pending has its own mirror
+        below via the engine's update_fof_split). Env-owned keys the engine never
+        reads; cheap plain-list writes."""
         if g is None or g.pending is None or g.pending.context is None:
             return
         ctx = g.pending.context
@@ -117,6 +109,7 @@ class CompoundBuilder:
         if b is not None: ctx["placed_b"] = list(b)
         if last is not None: ctx["last_placed"] = last
         if focus is not None: ctx["focus"] = focus
+        if blocks is not None: ctx["blocks_pending"] = {k: list(v) for k, v in blocks.items()}
 
     # ── feeding sub-actions ──────────────────────────────────────────────────
     def feed(self, g, action: int) -> bool:
@@ -172,7 +165,8 @@ class CompoundBuilder:
                 attacker = self.attackers[self.sel_attacker]
                 self.blocks.setdefault(attacker, []).append(self.items[i])
                 self.used_blockers.add(i)
-                self._mirror(g, a=[self.items[k] for k in self.used_blockers], last=self.items[i])
+                self._mirror(g, a=[self.items[k] for k in self.used_blockers],
+                             last=self.items[i], blocks=self.blocks)
             return False
         if t == "fof_split":
             iid = self.items[i]

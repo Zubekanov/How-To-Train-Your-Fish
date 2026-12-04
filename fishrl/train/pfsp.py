@@ -5,7 +5,7 @@ from a LEAGUE rather than always its mirror self. League members are:
 
   * scripted anchors -- ``random``, ``attacker``, ``heuristic`` (also the eval
     anchors, so the pool optimizes directly toward what the dashboard measures), and
-  * past selves -- a bounded ring of frozen actor+guesser snapshots appended each
+  * past selves -- a bounded ring of frozen actor snapshots appended each
     status report (this is the *fictitious* in fictitious self-play: training
     against a population of past versions fights cycling and catastrophic forgetting).
 
@@ -44,7 +44,7 @@ SCRIPTED_KINDS = ("random", "attacker", "heuristic", "heuristic_1_1", "heuristic
 class LeagueMember:
     name: str
     kind: str                    # "random" | "attacker" | "heuristic" | "self" | "scenario"
-    models: object = None        # frozen actor+guesser holder (kind == "self"); else None
+    models: object = None        # frozen actor holder (kind == "self"); else None
     wr: float = 0.5              # EMA win-rate OF THE LEARNER vs this member / scenario
     games: int = 0               # pool games played vs this member (diagnostics)
     weight: float = 1.0          # fixed prior multiplier on the sampling priority (config bias)
@@ -52,27 +52,24 @@ class LeagueMember:
 
 @dataclass
 class _FrozenSelf:
-    """Minimal frozen opponent holder: just the actor + guesser the learner faces.
-    Mirrors the attribute surface (`.actor`, `.guesser`) the match/collector code
-    reads, without copying the critic/public (unused as an opponent)."""
+    """Minimal frozen opponent holder: just the actor the learner faces (the
+    `.actor` surface the match/collector code reads; the critic is unused as an
+    opponent)."""
     actor: object
-    guesser: object
+
+
+def _frozen(actor):
+    actor.eval()
+    for p in actor.parameters():
+        p.requires_grad_(False)
+    return actor
 
 
 def _freeze_self(models, it: int) -> LeagueMember:
-    """Deep-copy the learner's actor (+ guesser, when the run has one) into a
-    frozen (eval, grad-free) league member tagged with the iteration it was taken
-    at. A bookkeeper-mode past-self is actor-only — its belief channel is a pure
-    state function with nothing to freeze."""
-    actor = copy.deepcopy(models.actor)
-    guesser = copy.deepcopy(models.guesser) if getattr(models, "guesser", None) is not None else None
-    for net in (actor, guesser):
-        if net is None:
-            continue
-        net.eval()
-        for p in net.parameters():
-            p.requires_grad_(False)
-    return LeagueMember(name=f"self@{it}", kind="self", models=_FrozenSelf(actor, guesser))
+    """Deep-copy the learner's actor into a frozen (eval, grad-free) league member
+    tagged with the iteration it was taken at."""
+    return LeagueMember(name=f"self@{it}", kind="self",
+                        models=_FrozenSelf(_frozen(copy.deepcopy(models.actor))))
 
 
 def priority(wr: float, mode: str = "hard", p: float = 2.0) -> float:
@@ -166,22 +163,20 @@ class PFSPLeague:
     def state_dict(self) -> dict:
         """Everything needed to restore the league across a restart: per-member
         EMA win-rates/game counts (anchors + scenarios, matched by NAME on load,
-        so membership changes are fine), and the past-self ring's actor+guesser
+        so membership changes are fine), and the past-self ring's actor
         weights. `weight` is NOT saved — it's config, reapplied at construction."""
         return {
             "anchors": [{"name": a.name, "wr": a.wr, "games": a.games}
                         for a in self.anchors],
             "selves": [{"name": s.name, "wr": s.wr, "games": s.games,
-                        "actor": s.models.actor.state_dict(),
-                        **({"guesser": s.models.guesser.state_dict()}
-                           if s.models.guesser is not None else {})}
+                        "actor": s.models.actor.state_dict()}
                        for s in self.selves],
         }
 
     def load_state_dict(self, state: dict, make_nets=None) -> None:
         """Restore saved EMAs onto matching anchor names (a member added since the
         save simply keeps its fresh wr=0.5) and rebuild the past-self ring.
-        `make_nets` is a zero-arg factory returning fresh (actor, guesser) modules
+        `make_nets` is a zero-arg factory returning a fresh actor module
         shaped like the learner's; when None the ring is left empty (it refills at
         each report, the pre-persistence behaviour)."""
         by_name = {a["name"]: a for a in state.get("anchors", [])}
@@ -193,18 +188,10 @@ class PFSPLeague:
         if make_nets is None or self.selves.maxlen == 0:
             return
         for s in state.get("selves", []):
-            actor, guesser = make_nets()
+            actor = make_nets()
             actor.load_state_dict(s["actor"])
-            if guesser is not None and "guesser" in s:
-                guesser.load_state_dict(s["guesser"])
-            for net in (actor, guesser):
-                if net is None:
-                    continue
-                net.eval()
-                for p in net.parameters():
-                    p.requires_grad_(False)
             self.selves.append(LeagueMember(
-                name=s["name"], kind="self", models=_FrozenSelf(actor, guesser),
+                name=s["name"], kind="self", models=_FrozenSelf(_frozen(actor)),
                 wr=float(s["wr"]), games=int(s["games"])))
 
     def summary(self, exclude_kinds: tuple = ()) -> str:

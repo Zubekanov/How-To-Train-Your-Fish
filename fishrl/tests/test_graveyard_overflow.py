@@ -1,18 +1,20 @@
-"""Graveyard overflow ordering (2026-08-22): at <= 32 cards the fill is unchanged; past
-that, AKs first, one of each distinct instant/sorcery name, then the newest of the rest --
-identically in every view (actor ref/fast, god, public, hands)."""
+"""Graveyard overflow ordering: the graveyard packs last into the fixed token budget.
+While it fits, its tokens are in append order; past the budget the kept tokens are
+chosen by value (AKs first, one of each distinct instant/sorcery name, then the
+newest of the rest) -- identically in the actor and critic views."""
 from __future__ import annotations
+
+import copy
 
 import numpy as np
 
-from fishrl.data import features as F
-from fishrl.data.features import encode_god, encode_god_ref, encode_hands, encode_public, encode_public_ref
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.obs import vocab as V
-from fishrl.obs.encoder import CARD_F, SLOTS, encode_observation, encode_observation_ref, graveyard_order
+from fishrl.obs.encoder import (CARD_F, F_ZONE, T_CARD, TOKENS_DIM, ZONE_INDEX, encode_critic,
+                                encode_observation, graveyard_order)
 
-N = SLOTS["graveyard"]
+_AK = "Accumulated Knowledge"
 
 
 def _game(n_gy: int, seed=5):
@@ -26,48 +28,76 @@ def _game(n_gy: int, seed=5):
     return g
 
 
-def _gy_rows(x, offset_rows):
-    rows = x[offset_rows * CARD_F:(offset_rows + N) * CARD_F].reshape(N, CARD_F)
-    return [V.CARD_NAMES[int(np.argmax(r[:V.N_NAMES]))] if r[:V.N_NAMES].any() else None for r in rows]
+def _overflowing_game(extra: int = 30, seed=5):
+    """The 80-card pool alone cannot outgrow the 95-token budget, so mill the whole
+    library and then append `extra` cloned cards (fresh instance ids) to the
+    graveyard until it overflows."""
+    g = _game(0, seed)
+    while g.library:
+        g.graveyard.append(g.library.pop(0).instance_id)
+    src = list(g.graveyard)
+    for k in range(extra):
+        o = copy.deepcopy(g.objects[src[k % len(src)]])
+        o.instance_id = f"clone{k}"
+        g.objects[o.instance_id] = o
+        g.graveyard.append(o.instance_id)
+    return g
+
+
+def _rows(x):
+    return x[:TOKENS_DIM].reshape(T_CARD, CARD_F)
+
+
+def _gy_names(x) -> list:
+    rows = _rows(x)
+    gy = rows[rows[:, F_ZONE + ZONE_INDEX["graveyard"]] == 1.0]
+    return [V.CARD_NAMES[int(np.argmax(r[:V.N_NAMES]))] for r in gy]
+
+
+def _n_other_tokens(x) -> int:
+    rows = _rows(x)
+    zone = rows[:, F_ZONE:F_ZONE + len(ZONE_INDEX)]
+    return int(((zone.sum(1) == 1.0) & (zone[:, ZONE_INDEX["graveyard"]] == 0.0)).sum())
 
 
 def test_order_helper():
-    items = [("Island", "Land"), ("Memory Lapse", "Instant"), ("Accumulated Knowledge", "Instant"),
-             ("Memory Lapse", "Instant"), ("Dandân", "Creature — Fish"), ("Ponder", "Sorcery"),
-             ("Accumulated Knowledge", "Instant"), ("Dandân", "Creature — Fish")]
+    items = [("Island", "Land"), ("Memory Lapse", "Instant"), (_AK, "Instant"),
+             ("Memory Lapse", "Instant"), ("Dandân", "Creature - Fish"), ("Ponder", "Sorcery"),
+             (_AK, "Instant"), ("Dandân", "Creature - Fish")]
     nm, tl = (lambda x: x[0]), (lambda x: x[1])
     assert graveyard_order(items, 8, nm, tl) == items                   # no overflow: untouched
     out = graveyard_order(items, 5, nm, tl)
-    assert [x[0] for x in out] == ["Accumulated Knowledge", "Accumulated Knowledge",
+    assert [x[0] for x in out] == [_AK, _AK,
                                    "Memory Lapse", "Ponder",           # one per distinct name
                                    "Dandân"]                            # newest of the rest
     assert graveyard_order(items, 2, nm, tl) == [items[2], items[6]]    # cap respected
 
 
 def test_no_change_below_capacity():
-    g = _game(N)
+    g = _game(40)
     names = [g.objects[i].name for i in g.graveyard]
-    x = encode_observation(g, "p1")
-    off = SLOTS["own_hand"] + SLOTS["opp_hand"] + SLOTS["own_bf"] + SLOTS["opp_bf"]
-    assert _gy_rows(x, off) == names                                    # append order, all 32
+    assert _gy_names(encode_observation(g, "p1")) == names              # append order, all 40
+    assert _gy_names(encode_critic(g)) == names
 
 
 def test_overflow_orders_by_value_in_every_view():
-    g = _game(46)
-    gy = [g.objects[i] for i in g.graveyard]
-    exp = [o.name for o in graveyard_order(gy, N, lambda o: o.name, lambda o: o.type_line)]
-    n_ak = sum(o.name == "Accumulated Knowledge" for o in gy)
-    assert exp[:n_ak] == ["Accumulated Knowledge"] * n_ak
-    assert len(exp) == N and set(exp) <= {o.name for o in gy}
-    # the newest card of the remainder survives; the oldest non-priority card does not
-    rest = [o for o in gy if o.name != "Accumulated Knowledge"]
-    assert rest[-1].name in exp
-    off_a = SLOTS["own_hand"] + SLOTS["opp_hand"] + SLOTS["own_bf"] + SLOTS["opp_bf"]
-    for fn in (encode_observation, encode_observation_ref):
-        assert _gy_rows(fn(g, "p1"), off_a) == exp
-    F.set_public_encoding(True)
-    off_c = 12 + 12 + 34 + 34
-    for fn in (encode_god, encode_god_ref, encode_public, encode_public_ref, encode_hands):
-        assert _gy_rows(fn(g), off_c) == exp, fn.__name__
-    assert np.array_equal(encode_observation(g, "p1"), encode_observation_ref(g, "p1"))
-    assert np.array_equal(encode_public(g), encode_public_ref(g))
+    g = _overflowing_game()
+    obj = g.objects
+    gy = list(g.graveyard)
+    n_ak = sum(obj[i].name == _AK for i in gy)
+    assert n_ak > 0
+    for x in (encode_observation(g, "p1"), encode_observation(g, "p2"), encode_critic(g)):
+        budget = T_CARD - _n_other_tokens(x)
+        assert budget < len(gy)                                          # really overflowing
+        exp = [obj[i].name for i in graveyard_order(gy, budget, lambda i: obj[i].name,
+                                                    lambda i: obj[i].type_line)]
+        got = _gy_names(x)
+        assert got == exp and len(got) == budget
+        assert got[:n_ak] == [_AK] * n_ak                                # every AK kept, first
+        # one of each distinct instant / sorcery name survives
+        spells = {obj[i].name for i in gy
+                  if any(t in obj[i].type_line.lower() for t in ("instant", "sorcery"))}
+        assert spells <= set(got)
+        # the newest card of the remainder survives
+        rest = [i for i in gy if obj[i].name != _AK and obj[i].name not in spells]
+        assert obj[rest[-1]].name in got

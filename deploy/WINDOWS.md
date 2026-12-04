@@ -33,9 +33,9 @@ where CUDA exists.
 ## Training
 
 ```powershell
-python -m fishrl.train --resume --iters 0 --encoder flat --critic-encoder entity `
-    --scenario-frac 0.3 --report-every-seconds 3600 --checkpoint-every-seconds 900 `
-    --collect-workers 8 --reserve-cores 2
+python -m fishrl.train --resume --iters 0 --gpu --scenario-pool --pool-frac 0.6 `
+    --report-every-seconds 3600 --checkpoint-every-seconds 900 `
+    --collect-workers 16 --infer-server --reserve-cores 2
 ```
 
 (or just run `deploy\fishrl-selfplay.ps1`). `Ctrl-C` = graceful stop with a
@@ -115,17 +115,18 @@ Machine flags only — placement, never training semantics; default `""`
 
 ### `--infer-server` (batched collection inference)
 
-Batch-1 network forwards were the collectors' real cost: the entity actor
-streams ~14 MB of fp32 weights per decision, and with 8 workers that is
-DRAM-bound (measured 0.8 ms solo → 3.7 ms contended per forward). The flag
+Batch-1 network forwards are the collectors' real cost: in v3 the entity actor
+streamed ~14 MB of fp32 weights per decision, and with 8 workers that was
+DRAM-bound (measured 0.8 ms solo → 3.7 ms contended per forward); the v4
+transformer actor costs several ms per batch-1 CPU forward. The flag
 starts ONE server process (fishrl.train.inference) on the training device
-that answers every worker's learner actor/guesser forward in pending-batch
+that answers every worker's learner actor forward in pending-batch
 order via shared-memory slots, replaying **CUDA graphs** per batch bucket
-(the eager forward is ~60 kernel launches ≈ 0.54 ms regardless of batch; a
-graph replay is ~0.22 ms). Weights are pushed + ACKed at submit — served
+(the eager forward is dozens of kernel launches whatever the batch; a graph
+replay removes the launch cost), under bf16 autocast. Weights are pushed + ACKed at submit — served
 forwards are exactly as fresh as the worker-local path — sampling RNG stays
 in the workers, and a server timeout falls back to local nets, so it can
-degrade but not kill a run. Live A/B (13-min arms of the real regime,
+degrade but not kill a run. Live A/B on v3 (13-min arms of the real regime,
 it≈505k): 1645 → **2079 it/h (+26%)**; worker cost 6.4 → 3.8 ms/decision
 (the DRAM contention is gone entirely). Wall-clock only, opt-in, and off
 everywhere serial (ODROID). The polling is deliberately sleepless while
@@ -222,14 +223,14 @@ deploy\fishrl-serve.ps1                  # binds the primary LAN IPv4 on :8765
 on this PC the dashboard's *End training session* button drops TWO files next to the
 checkpoint: a `STOP` file the trainer consumes at the next iteration boundary
 (graceful checkpoint), and a `TEARDOWN` marker the session bat (`fishrl-pc.bat` /
-`fishrl-bc.bat`) consumes after the trainer exits to close the WHOLE session — eval
+the launcher) consumes after the trainer exits to close the WHOLE session — eval
 panel, dashboard server (whose exit closes its minimized window), and the trainer
 console itself. The browser tab can't be closed from outside; the page detects the
 dashboard going away after the click and renders "session ended" instead of an
 error. A `Ctrl-C` end leaves no marker: the dashboard stays up and the console
 pauses so the run can be read out (the old behaviour). Everything is matched on the
-lineage dir, so two sessions side by side (v2 on :8765, bc on :8766) tear down
-independently. Both bats also clear a stale `TEARDOWN` at startup — a marker left
+lineage dir, so two sessions side by side (on different ports) tear down
+independently. The bat also clears a stale `TEARDOWN` at startup — a marker left
 by a session that died before consuming it is not the next session's to honor (the
 same hygiene the trainer applies to a stale `STOP`). On the ODROID the buttons are
 *Stop/Start trainer* and *Run eval panel now* (`sudo -n systemctl`; needs the

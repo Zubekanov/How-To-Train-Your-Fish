@@ -31,10 +31,11 @@ class HeuristicMatch:
     "heuristic_1_2", ... — separate PFSP pool opponents)."""
 
     def __init__(self, stops_mode: str = "default", max_decisions: int = 4000,
-                 profile: str = "heuristic"):
+                 profile: str = "heuristic", text_change_mode: str = "guided"):
         self.stops_mode = stops_mode
         self.max_decisions = max_decisions
         self.profile = profile
+        self.text_change_mode = text_change_mode
 
     def reset(self, seed=None) -> dict:
         self.g = E.new_sandbox_game(load_decklist(), seed=seed, p1_name="p1",
@@ -66,7 +67,7 @@ class HeuristicMatch:
         if self._builder is not None:
             mask = self._builder.mask()
         elif self.g.pending is not None and self.g.pending.player == SEAT:
-            mask = atomic_mask(self.g, SEAT)
+            mask = atomic_mask(self.g, SEAT, self.text_change_mode)
         else:
             mask = np.zeros(A.N, dtype=np.int8)
         prog = self._builder.progress() if self._builder is not None else 0.0

@@ -4,12 +4,13 @@ The library is shared and both seats draw one per turn, so the loser is decided 
 (library_count mod 2) XOR (whose draw is next) -- and every EXTRA card drawn flips it. The
 observation already carried the count, but only as len/80.0: an MLP given a direct supervised
 label cannot recover parity from that float (0.508 vs a 0.514 base rate) and the 592h actor had
-not learned it (trunk 0.525) -- see fishrl/eval/probe_deckout_clock.py. These features are a
+not learned it (trunk 0.525). These features are a
 RE-ENCODING of information already present, so the rule itself must be exactly right.
 """
 import numpy as np
 
-from fishrl.obs.encoder import OBS_DIM, deckout_clock, encode_observation
+from fishrl.obs.encoder import (ACTOR_GLOBALS, CRITIC_GLOBALS, OBS_DIM, TOKENS_DIM, deckout_clock,
+                                encode_critic, encode_observation)
 
 
 class _G:
@@ -85,7 +86,11 @@ def test_clock_is_in_the_observation_and_is_seat_relative():
     g = env.g
     o1, o2 = encode_observation(g, "p1"), encode_observation(g, "p2")
     assert o1.shape == (OBS_DIM,)
-    c1, c2 = o1[-3:], o2[-3:]
+    k = TOKENS_DIM + ACTOR_GLOBALS["clock"][0]
+    c1, c2 = o1[k:k + 3], o2[k:k + 3]
     assert c1[0] == c2[0] == float(len(g.library) % 2)   # parity is seat-agnostic
     assert c1[1] != c2[1]                                # exactly one seat draws next
     assert c1[2] != c2[2]                                # exactly one seat decks first
+    # the critic carries the same clock, from p1's side
+    kc = TOKENS_DIM + CRITIC_GLOBALS["clock"][0]
+    assert np.array_equal(encode_critic(g)[kc:kc + 3], c1)

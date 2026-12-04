@@ -1,6 +1,6 @@
 """Scenario-curriculum harness tests: the base env is unchanged, pools build from
 real play, the terminators give the right terminal result, and scenario winners
-propagate through the belief wrapper + collector into the PPO buffer."""
+propagate through the collector into the PPO buffer."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -77,17 +77,18 @@ def _accounted(g) -> int:
                   for p in ("p1", "p2")))
 
 
-# ── scenario winner flows through belief wrapper + collector into the buffer ──
+# -- scenario winner flows through the collector into the buffer --
 def test_scenario_winner_propagates_to_buffer():
-    from fishrl.train.belief_env import BeliefAugmentedEnv
     from fishrl.train.collector import collect_games, random_act_fn
 
     scn = _small(BoardPresenceScenario)
-    senv = BeliefAugmentedEnv(None, belief=False, env=ScenarioEnv(scn, max_decisions=600))
+    senv = ScenarioEnv(scn, max_decisions=600)
     buf = collect_games(senv, random_act_fn(np.random.default_rng(0)), 4, 0,
                         critic=None, max_decisions=600)
-    assert buf.steps
+    assert buf.steps and len(buf.games) == 4
     assert all(s.winner in ("p1", "p2", None) for s in buf.steps)
+    # each step carries its own game's verdict (the env's, not g.result's)
+    assert all(buf.games[s.game_id] == s.winner for s in buf.steps)
 
 
 # ── known-threat denial: surgery is sound and denial flips the outcome ───────

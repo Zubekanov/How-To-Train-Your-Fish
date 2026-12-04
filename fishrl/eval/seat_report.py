@@ -26,9 +26,8 @@ def load_models(ckpt_path: str):
     cfg = config_from_checkpoint(pl["config"], device="cpu")
     m = build_models(cfg)
     _load_model_state(m, pl["models"])
-    for net in (m.actor, m.critic, m.guesser, m.public):
-        if net is not None:
-            net.eval()
+    m.actor.eval()
+    m.critic.eval()
     return m, cfg, int(pl.get("done", 0))
 
 
@@ -43,7 +42,8 @@ def main() -> None:
     torch.manual_seed(args.seed)
     m, cfg, done = load_models(args.ckpt)
     c = seat_diag_counts(m, n_games=args.games, seed=args.seed,
-                         max_decisions=args.max_decisions, use_belief=cfg.use_belief)
+                         max_decisions=args.max_decisions,
+                         text_change_mode=cfg.text_change_mode)
     r = seat_diag_rates(c)
 
     print(f"seat/play-draw diagnostic  ckpt={args.ckpt}  it={done}  "

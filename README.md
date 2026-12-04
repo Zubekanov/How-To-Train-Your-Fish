@@ -2,11 +2,11 @@
 
 Adversarial machine learning agents for the game of Forgetful Fish aka Dandân.
 
-> **Status (2026-09-02): training concluded.** The final agent is
-> `checkpoints-v3/best.pt` (iteration 196,263; ~0.75 win-rate vs the v1.3
-> heuristic across 2,000-game benches). The full story — run history, final
-> benchmarks, lessons — is in [`docs/FINAL-REPORT.md`](docs/FINAL-REPORT.md).
-> The lineage remains locally resumable via `deploy\fishrl-pc.bat`.
+> **Status: v4 (this branch).** A fresh-start architecture: packed card tokens,
+> a transformer backbone and a pointer action head (see
+> [`docs/DESIGN.md` Part 6](docs/DESIGN.md#part-6)). The concluded v3 run
+> (`checkpoints-v3/best.pt`, ~0.75 vs the v1.3 heuristic) and its story in
+> [`docs/FINAL-REPORT.md`](docs/FINAL-REPORT.md) load only from the `main` branch.
 
 `fishrl` wraps a complete Forgetful Fish rules engine (vendored from the Website
 project under `fishrl/forgetful_fish/`, logic unmodified) as a **PettingZoo AEC**
@@ -55,24 +55,29 @@ print(evaluate(RandomMaskedPolicy().act, n_games=20))   # win/loss record
 
 ## Self-play training stack
 
-Adversarial self-play (masked PPO) plus two auxiliary belief/outcome models:
+Adversarial self-play with masked PPO over a shared actor and a separate critic:
 
-- **Hand-guesser** (`models/guesser.py`): per-seat, takes the fair perspective view
-  ⊕ its previous guess, predicts the **opponent's hand as per-name expected counts**
-  (Poisson). Its output augments the actor's observation via `BeliefAugmentedEnv`.
-- **Advantage estimators** (`models/estimators.py`): both output **P(p1 wins)**,
-  trained vs the terminal winner — a **privileged** one (full hidden info; also the
-  PPO critic, asymmetric actor-critic) and a **public** one (mutual knowledge only).
+- **Actor** (`models/policy.py`): the card-token backbone (`models/backbone.py`)
+  over the seat's fair observation, then a **pointer head** -- every slot action
+  (play hand card i, tap/activate permanent i, pick candidate k) is scored from the
+  contextualised token of the card it refers to; the remaining actions from the
+  pooled context vector.
+- **Critic** (`models/estimators.py`): the same backbone architecture (own weights)
+  over the critic observation -- p1-oriented, both hands visible, exact per-name
+  library counts -- giving **P(p1 wins)** plus a deckout-winner auxiliary head.
+- **Belief**: the actor's observation carries the analytic bookkeeper
+  (`obs/belief.py`): per-name expected counts of the opponent's hand and the unseen
+  pool, a pure function of public information.
 
 ```python
 from fishrl.train.config import Config
 from fishrl.train.train_loop import train, build_models
-cfg = Config(iters=50, games_per_iter=8)      # CPU-friendly defaults
-models = train(cfg, build_models(cfg))         # warmup -> PPO self-play
+cfg = Config(iters=50, games_per_iter=8)       # CPU-friendly defaults
+models = train(cfg, build_models(cfg))          # critic warmup -> PPO self-play
 
-from fishrl.eval.metrics import winrate_vs_random, winrate_vs_heuristic, estimator_metrics, collect_eval_batch
+from fishrl.eval.metrics import winrate_vs_random, winrate_vs_heuristic, critic_metrics, collect_eval_batch
 print(winrate_vs_random(models), winrate_vs_heuristic(models))
-print(estimator_metrics(models, collect_eval_batch(models)))   # privileged should beat public
+print(critic_metrics(collect_eval_batch(models)))
 ```
 
 Or run the end-to-end demo: `python -m fishrl.eval.smoke`.
@@ -80,15 +85,20 @@ Or run the end-to-end demo: `python -m fishrl.eval.smoke`.
 ### Running (CPU by default, `--gpu` to use CUDA)
 
 The runnable entry points take a `--gpu` flag (falls back to CPU with a warning if
-CUDA isn't available). Models and per-update minibatches move to the device; rollout
-collection stays on CPU (the engine is pure Python), so the GPU mainly accelerates
-the network updates.
+CUDA isn't available). The engine is pure Python, so collection runs in CPU worker
+processes (`--collect-workers N`); `--infer-server` batches every worker's actor
+forwards on the GPU (CUDA graphs, bf16), and the PPO update runs there too.
 
 ```bash
-python -m fishrl.train --iters 200 --encoder entity         # bounded run
+python -m fishrl.train --iters 200                           # bounded run
+python -m fishrl.train --gpu --collect-workers 16 --infer-server --tf-layers 2
 python -m fishrl.eval.smoke --gpu                            # short demo + metrics
-python -m fishrl.eval.ab_encoder --gpu                       # flat-vs-entity A/B
 ```
+
+Architecture flags (`--d-model`, `--tf-layers`, `--tf-heads`, `--ctx-dim`,
+`--critic-hidden`, `--text-change`) apply to a fresh run only; a resume reads them
+from the checkpoint and refuses weights trained against a different observation
+layout (`encoder.LAYOUT_ID`).
 
 ### Opponent pool / PFSP league
 
@@ -188,58 +198,52 @@ each panel — the plottable companion to the journald lines. History from befor
 
 Key design points: one shared policy plays both seats; each env step (including
 compound-decision sub-steps) is one PPO transition; per-seat GAE uses a single
-zero-sum sign convention (`V_p1 = -V_p2`, guarded by `tests/test_perspective.py`);
-the guesser is frozen within each PPO update and slow-refreshed between iterations.
+zero-sum sign convention (`V_p1 = -V_p2`, guarded by `tests/test_perspective.py`).
+The actor and critic have separate optimizers and gradient clips on a shared
+warmup/cosine LR schedule (`--lr-actor`, `--lr-critic`, `--lr-warmup-iters`,
+`--lr-decay-iters`); the actor trains on choice steps only (a forced step carries no
+gradient), the critic on every step.
 
-### Per-card observation features (`obs/encoder.py`, `CARD_F`)
+### Observation (`obs/encoder.py`)
 
-Each card slot encodes: name one-hot (20-card vocab) + unknown bit; generic type
-flags (land/creature/instant/sorcery); **effective basic land type** (5-way
-multi-hot read from the *rewritten* type line, so a Mind-Bended Island reads as
-Swamp); **basic types referenced in the oracle text** (5-way, e.g. a Dandân's
-"Island" clause after a text change); a **text-altered flag**; power/toughness/
-damage/counters; tapped / summoning-sick / controller-is-self; and a known bit.
-Text changes (Mind Bend / Crystal Spray / Vision Charm) are thus fully visible to
-agents, including which basic type a permanent currently is.
+The observation is ``[95 card tokens x CARD_F] [globals] [index map]``, packed on
+the CPU: only occupied cards, zone by zone, each token carrying its zone as a
+one-hot field. A token holds the card's identity (name one-hot, or "unknown" for a
+hidden card), its effective and text-referenced basic land types (text changes are
+fully visible, permanent vs until-end-of-turn separately), stats and status
+(tapped, summoning-sick, controller, phased out), and relational fields: attacker
+link ids with matching ids on blockers, a depth id on each stack object with the
+matching "targeted by" bit on its target, stack kind and chosen mode, true depth
+for known library cards, and the acting seat's in-progress compound arrangement.
+The index map tells the pointer head which token each slot action refers to.
+Visibility is enforced in the encoder: the opponent's unseen hand cards are
+identity-free tokens, unknown library cards are absent, and the opponent's
+decision context is hidden (`tests/test_obs_aliasing.py`).
 
-### Front-end encoder (`Config.encoder`)
+### Model (`models/backbone.py`)
 
-`"flat"` is an MLP over the raw observation. `"entity"` reshapes the same
-flat vector into per-card rows and applies a **shared card encoder** (name embedding
-+ feature MLP, learned once and reused across every zone/slot), with zone and
-positional embeddings and masked mean+max pooling per zone — far fewer params
-(actor 1.48M→0.43M) and built to compose relational structure. `"attention"` adds
-cross-zone self-attention and a learned per-zone attention pool on top of the entity
-front-end. The critic gets more capacity (`Config.critic_hidden`) since it is off the
-inference path.
-
-The encoder is resolved **per net** (`--encoder` is the base; `--actor-encoder`,
-`--critic-encoder`, `--guesser-encoder`, `--public-encoder` override it). Current
-defaults (`fishrl/train/config.py`): base `encoder="flat"`, and
-**`critic_encoder="entity"`** — on the on-policy privileged-critic A/B, entity is the
-calibration winner (Brier 0.261 vs flat 0.342), it is off the deployment path, and
-it is ~free now that the value pass is batched post-collection. The actor/guesser/
-public stay `"flat"` until a win-rate head-to-head backs flipping them
-(`fishrl.eval.actor_headtohead` is that experiment). Compare critics with
-`python -m fishrl.eval.ab_encoder`.
+A shared card encoder (name embedding + feature MLP, LayerNorm), a [CLS] token
+projected from the globals, `--tf-layers` Pre-LN transformer blocks whose attention
+carries a learned relational bias on the stack-target and blocker-attacker links,
+then per-zone masked mean and max pooling into a context vector. Shapes are static
+throughout, so the forward is CUDA-graph and `torch.compile` friendly.
 
 ## Layout
 
 ```
 fishrl/
-  forgetful_fish/   vendored rules engine (state, engine, cards, ai) — do not edit
-  data/             fish_cards.json (the 80-card decklist), buffer.py (rollout
-                    buffer), features.py (god-state features for the critic)
+  forgetful_fish/   vendored rules engine (state, engine, cards, ai) - do not edit
+  data/             fish_cards.json (the 80-card decklist), buffer.py (rollout buffer)
   env/              aec_env.py (FishAEC), driver.py, apply.py
-  spaces/           action_space.py, masking.py, compound.py
-  obs/              encoder.py, vocab.py
-  models/           policy.py, estimators.py, guesser.py, mlp.py, entity_encoder.py
-  opponents/        random_masked.py, heuristic.py (sandbox eval vs ai.py)
+  spaces/           action_space.py, masking.py, compound.py, candidates.py
+  obs/              encoder.py, belief.py, vocab.py
+  models/           backbone.py, policy.py, estimators.py
+  opponents/        random_masked.py, attacker.py, heuristic.py
   selfplay/         pettingzoo_api.py (env / raw_env factory)
-  train/            config.py, train_loop.py, ppo.py, collector.py, pfsp.py,
-                    scenarios/, checkpoint.py, stats.py, ...
-  eval/             metrics.py, parallel_panel.py, smoke.py, ab_encoder.py,
-                    actor_headtohead.py, backfill_stats.py, profilers
+  train/            config.py, train_loop.py, ppo.py, collector.py, pcollect.py,
+                    inference.py, pfsp.py, scenarios/, checkpoint.py, stats.py, ...
+  eval/             metrics.py, parallel_panel.py, seat_report.py, smoke.py,
+                    backfill_stats.py
   tests/            pytest suite
 deploy/             systemd units + launchers for the offline service (see deploy/README.md)
 ```
@@ -255,8 +259,9 @@ deploy/             systemd units + launchers for the offline service (see deplo
   are addressed by zone-slot index; combinatorial decisions (scry, blocks,
   Fact-or-Fiction split, ...) are accumulated by an env-side builder and only sent
   to the engine once well-formed. Every unmasked action is guaranteed accepted.
-- **Observations** come strictly from `state.current_view`, which enforces
-  hidden-information legality (no opponent-hand / unknown-library leakage).
+- **Observations** enforce hidden-information legality in the encoder (no
+  opponent-hand / unknown-library / opponent-decision leakage), guarded by
+  `tests/test_obs_aliasing.py`.
 - **Reward**: sparse terminal ±1 (zero-sum). `stops_mode="default"` keeps the
   decision space small (act at own mains + responses); `"full"` gives priority at
   every step.

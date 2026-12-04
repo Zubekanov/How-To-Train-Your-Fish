@@ -1,4 +1,5 @@
-"""Guided text-change masking (Config.text_change_mode; fishrl.spaces.masking).
+"""Guided text-change masking (Config.text_change_mode, passed to
+fishrl.spaces.masking.atomic_mask).
 
 The 5x5 choose_text_change block collapses to {EFFECT, NO-OP} in "guided" mode and
 {EFFECT} in "auto": EFFECT = the type written on the targeted card -> the first
@@ -8,19 +9,10 @@ legacy mask, and guided may only ever SHRINK the legal set.
 """
 from __future__ import annotations
 
-import numpy as np
-import pytest
-
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.spaces import action_space as A
 from fishrl.spaces import masking
-
-
-@pytest.fixture(autouse=True)
-def _restore_mode():
-    yield
-    masking.set_text_change_mode("full")
 
 
 def _game_with_pending_text_change():
@@ -54,8 +46,7 @@ def _tc_ids(mask) -> set:
 
 def test_full_mode_is_the_legacy_25_minus_diagonal():
     g = _game_with_pending_text_change()
-    masking.set_text_change_mode("full")
-    ids = _tc_ids(masking.atomic_mask(g, "p1"))
+    ids = _tc_ids(masking.atomic_mask(g, "p1", "full"))
     assert len(ids) == 20                       # 5x5 minus the no-op diagonal
     for li in ids:
         frm, to = A.text_change_pair(li)
@@ -64,10 +55,8 @@ def test_full_mode_is_the_legacy_25_minus_diagonal():
 
 def test_guided_mode_is_effect_plus_noop_and_a_subset_of_full():
     g = _game_with_pending_text_change()
-    masking.set_text_change_mode("full")
-    full = _tc_ids(masking.atomic_mask(g, "p1"))
-    masking.set_text_change_mode("guided")
-    ids = _tc_ids(masking.atomic_mask(g, "p1"))
+    full = _tc_ids(masking.atomic_mask(g, "p1", "full"))
+    ids = _tc_ids(masking.atomic_mask(g, "p1", "guided"))
     assert ids <= full and len(ids) == 2
     pairs = {A.text_change_pair(li) for li in ids}
     # EFFECT: Island (written on the target) -> Plains (first type absent from
@@ -84,8 +73,7 @@ def test_guided_mode_is_effect_plus_noop_and_a_subset_of_full():
 
 def test_auto_mode_is_effect_only():
     g = _game_with_pending_text_change()
-    masking.set_text_change_mode("auto")
-    ids = _tc_ids(masking.atomic_mask(g, "p1"))
+    ids = _tc_ids(masking.atomic_mask(g, "p1", "auto"))
     assert len(ids) == 1
     assert A.text_change_pair(next(iter(ids))) == ("Island", "Plains")
 
@@ -93,15 +81,13 @@ def test_auto_mode_is_effect_only():
 def test_guided_falls_back_to_full_when_nothing_to_analyse():
     g = _game_with_pending_text_change()
     g.pending.context["change_targets"] = []    # nothing the helper can read
-    masking.set_text_change_mode("guided")
-    ids = _tc_ids(masking.atomic_mask(g, "p1"))
+    ids = _tc_ids(masking.atomic_mask(g, "p1", "guided"))
     assert len(ids) == 20                       # never invents; falls back to full
 
 
 def test_guided_effect_is_accepted_by_the_engine():
     g = _game_with_pending_text_change()
-    masking.set_text_change_mode("guided")
-    ids = _tc_ids(masking.atomic_mask(g, "p1"))
+    ids = _tc_ids(masking.atomic_mask(g, "p1", "guided"))
     li = next(i for i in ids if A.text_change_pair(i) == ("Island", "Plains"))
     frm, to = A.text_change_pair(li)
     assert E.complete_text_change(g, "p1", frm, to)   # the mask contract holds

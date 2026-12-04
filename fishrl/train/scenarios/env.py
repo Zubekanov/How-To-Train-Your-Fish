@@ -15,8 +15,10 @@ from fishrl.forgetful_fish import engine as E
 
 
 class ScenarioEnv(FishAEC):
-    def __init__(self, scenario, stops_mode: str = "default", max_decisions: int = 2000):
-        super().__init__(stops_mode=stops_mode, max_decisions=max_decisions)
+    def __init__(self, scenario, stops_mode: str = "default", max_decisions: int = 2000,
+                 text_change_mode: str = "guided"):
+        super().__init__(stops_mode=stops_mode, max_decisions=max_decisions,
+                         text_change_mode=text_change_mode)
         self.scenario = scenario
         self.scn_ctx: dict = {}
 

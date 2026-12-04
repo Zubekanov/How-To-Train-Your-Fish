@@ -12,9 +12,12 @@ from fishrl.train.config import Config
 from fishrl.train.pcollect import ParallelCollector, parse_affinity
 from fishrl.train.train_loop import build_models, train
 
+# a tiny model: these tests exercise the collection plumbing, not the network
+TINY = dict(d_model=32, tf_layers=1, tf_heads=2, ctx_dim=64, critic_hidden=(32, 32),
+            amp=False, gns_every=0)
 
 def _run(workers: int, affinity: str = "") -> dict:
-    cfg = Config(iters=2, games_per_iter=6, warmup_games=2, warmup_epochs=1,
+    cfg = Config(**TINY, iters=2, games_per_iter=6, warmup_games=2, warmup_epochs=1,
                  max_decisions=300, report_winrate_games=0,
                  pool_frac=0.5, league_size=2,
                  pfsp_anchors=("random", "attacker", "heuristic"),
@@ -44,7 +47,7 @@ def test_affinity_spec_parses_strictly():
 def test_pipeline_flag_ignored_without_workers():
     """--pipeline-collect on a serial trainer must warn and fall back, never crash
     (the ODROID path if the flag ever leaks into train.args)."""
-    cfg = Config(iters=1, games_per_iter=2, warmup_games=1, warmup_epochs=1,
+    cfg = Config(**TINY, iters=1, games_per_iter=2, warmup_games=1, warmup_epochs=1,
                  max_decisions=100, report_winrate_games=0, pool_frac=0.0,
                  collect_workers=0, pipeline_collect=True, seed=3)
     lines: list = []
@@ -59,7 +62,7 @@ def test_pipelined_run_completes_with_full_game_accounting():
     update, one-update-stale weights), never HOW MANY: every iteration's games
     must all arrive and be booked. League evolution legitimately differs from
     serial (sampling sees EMAs one iteration late), so only counts are pinned."""
-    cfg = Config(iters=3, games_per_iter=4, warmup_games=2, warmup_epochs=1,
+    cfg = Config(**TINY, iters=3, games_per_iter=4, warmup_games=2, warmup_epochs=1,
                  max_decisions=200, report_winrate_games=0,
                  pool_frac=0.5, league_size=2,
                  pfsp_anchors=("random", "attacker"),
@@ -85,7 +88,7 @@ def test_gather_rebuilds_a_poisoned_pool(monkeypatch):
 
     monkeypatch.setattr(time, "sleep", lambda *a, **k: None)   # skip the 10s backoff
 
-    cfg = Config(device="cpu", collect_workers=2, max_decisions=200,
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=200,
                  pool_frac=0.0, seed=0)
     m = build_models(cfg)
     pc = ParallelCollector(cfg, 2)
@@ -117,7 +120,7 @@ def test_retry_chunk_honors_stop_during_backoff(monkeypatch):
 
     monkeypatch.setattr(time, "sleep", lambda *a, **k: None)   # backoff must not gate the test
 
-    cfg = Config(device="cpu", collect_workers=2, max_decisions=100, pool_frac=0.0, seed=0)
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=100, pool_frac=0.0, seed=0)
     pc = ParallelCollector(cfg, 2, should_stop=lambda: True)    # stop is already requested
     try:
         with pytest.raises(CollectorStopped):
@@ -145,7 +148,7 @@ def test_streamed_run_completes_with_full_game_accounting():
     """Streamed collection: one task per game, stream_depth sets in flight, games
     consumed in completion order. Every iteration still books exactly
     games_per_iter games; the pool is left holding stream_depth sets' worth."""
-    cfg = Config(iters=3, games_per_iter=4, warmup_games=2, warmup_epochs=1,
+    cfg = Config(**TINY, iters=3, games_per_iter=4, warmup_games=2, warmup_epochs=1,
                  max_decisions=200, report_winrate_games=0,
                  pool_frac=0.5, league_size=2,
                  pfsp_anchors=("random", "attacker"),
@@ -160,7 +163,7 @@ def test_streamed_run_completes_with_full_game_accounting():
 
 
 def test_take_returns_completion_order_and_keeps_rest():
-    cfg = Config(device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0)
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0)
     m = build_models(cfg)
     pc = ParallelCollector(cfg, 2)
     try:
@@ -181,7 +184,7 @@ def test_weights_ring_versions_and_torn_read_guard():
     """Tasks carry a ring stamp, not the blob; an overwritten slot resolves to the
     newest version instead of a torn read."""
     from fishrl.train.pcollect import _ring_read
-    cfg = Config(device="cpu", collect_workers=1, max_decisions=60, pool_frac=0.0, seed=0)
+    cfg = Config(**TINY, device="cpu", collect_workers=1, max_decisions=60, pool_frac=0.0, seed=0)
     m = build_models(cfg)
     pc = ParallelCollector(cfg, 1)
     try:
@@ -204,13 +207,12 @@ def test_pack_unpack_roundtrip_is_exact():
     import numpy as np
     from fishrl.data.buffer import RolloutBuffer, Step
     from fishrl.train.pcollect import _pack_buf, _unpack_buf
-    god0 = np.zeros(3, dtype=np.float32)
+    crit0 = np.zeros(3, dtype=np.float16)
     buf = RolloutBuffer()
     for i in range(5):
-        buf.add(Step(seat="p1" if i % 2 == 0 else "p2", x_act=np.full(4, i, np.float32),
+        buf.add(Step(seat="p1" if i % 2 == 0 else "p2", x_act=np.full(4, i, np.float16),
                      mask=np.array([1, 0, i % 2], np.int8), action=i, logp=-0.1 * i, value=0.2 * i,
-                     god_feat=god0, pub_feat=np.full(2, -i, np.float32),
-                     guess_in=np.zeros(2, np.float32), cnt_target=np.ones(2, np.float32),
+                     crit=crit0 if i in (0, 4) else np.full(3, -i, np.float16),
                      winner="p1" if i < 3 else None, game_id=7, truncated=i == 4, deckout_end=i == 1))
     buf.games = ["p1"]; buf.meta = [{"truncated": False}]
     back = _unpack_buf(_pack_buf(buf))
@@ -218,9 +220,9 @@ def test_pack_unpack_roundtrip_is_exact():
     for a, b in zip(buf.steps, back.steps):
         for f in ("seat", "action", "logp", "value", "winner", "game_id", "truncated", "deckout_end"):
             assert getattr(a, f) == getattr(b, f), f
-        for f in ("x_act", "mask", "god_feat", "pub_feat", "guess_in", "cnt_target"):
+        for f in ("x_act", "mask", "crit"):
             assert np.array_equal(getattr(a, f), getattr(b, f)), f
-    assert back.steps[0].god_feat is back.steps[4].god_feat          # shared zero row survives
+            assert getattr(b, f).dtype == getattr(a, f).dtype, f
     assert len(_unpack_buf(_pack_buf(RolloutBuffer())).steps) == 0
 
 
@@ -231,22 +233,21 @@ def test_shm_transport_roundtrip():
     from fishrl.train.pcollect import _decode, _pack_buf, _shm_pack
     buf = RolloutBuffer()
     for i in range(4):
-        buf.add(Step(seat="p1", x_act=np.full(6, i, np.float32), mask=np.array([1, 0], np.int8),
-                     action=i, logp=-0.5, value=0.1, god_feat=np.zeros(3, np.float32),
-                     pub_feat=np.full(2, -i, np.float32), guess_in=np.zeros(2, np.float32),
-                     cnt_target=np.ones(2, np.float32), winner="p2", game_id=0))
+        buf.add(Step(seat="p1", x_act=np.full(6, i, np.float16), mask=np.array([1, 0], np.int8),
+                     action=i, logp=-0.5, value=0.1, crit=np.full(2, -i, np.float16),
+                     winner="p2", game_id=0))
     buf.games = ["p2"]
     blob = _shm_pack([(0, _pack_buf(buf)), (-1, {"gap": 0.0, "play": 1.0, "pid": 1})])
     got = _decode(blob)
     assert got[0][0] == 0 and got[1][0] == -1
     back = got[0][1]
     assert back.cols and np.array_equal(back.column("x_act"), np.stack([s.x_act for s in buf.steps]))
-    assert np.array_equal(back.steps[3].pub_feat, np.full(2, -3, np.float32))
+    assert np.array_equal(back.steps[3].crit, np.full(2, -3, np.float16))
 
 
 @pytest.mark.skipif(not __import__("os").name == "posix", reason="POSIX shared memory only")
 def test_shm_pool_roundtrip_and_recycle():
-    cfg = Config(device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0,
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0,
                  shm_pool_blocks=3, shm_block_mb=16)
     m = build_models(cfg)
     pc = ParallelCollector(cfg, 2)

@@ -9,10 +9,10 @@ rem    2. runs win-rate panels alongside the session, every 15 min
 rem    3. trains in THIS window: resumes %CKPT%\latest.pt, or FRESH-starts (with the
 rem       architecture in deploy\train.args) when the dir is empty
 rem
-rem  The active lineage is checkpoints-v3 (bookkeeper belief + HANDS critic (2026-08-21) +
-rem  parity aux, actor warm-started from checkpoints-v2\best.pt -- see
-rem  fishrl.train.bootstrap_v3). v2 (382h entity run) and the 622h flat run are
-rem  preserved untouched in checkpoints-v2\ and checkpoints\.
+rem  The active lineage is checkpoints-v4 (packed card tokens + transformer
+rem  backbone + pointer action head, fresh start). Earlier lineages are preserved
+rem  untouched in checkpoints-v3\, checkpoints-v2\ and checkpoints\; they load
+rem  only from a checkout of the main branch.
 rem
 rem  End with Ctrl-C here or the dashboard's "End training session" button:
 rem  either way the trainer checkpoints gracefully at the next iteration
@@ -38,11 +38,9 @@ rem ============================================================================
 setlocal
 for %%i in ("%~dp0..") do set "REPO=%%~fi"
 set "PY=%REPO%\.venv\Scripts\python.exe"
-rem The ACTIVE run lives here. checkpoints-v3 is the bookkeeper/public-critic lineage
-rem (seed it first: python -m fishrl.train.bootstrap_v3). v2 and the flat run are
-rem preserved in checkpoints-v2\ and checkpoints\. To go back, point CKPT there. (--resume auto-starts fresh when the dir has no checkpoint, so
-rem the first launch of a new dir bootstraps the architecture from deploy\train.args.)
-set "CKPT=%REPO%\checkpoints-v3"
+rem The ACTIVE run lives here. (--resume auto-starts fresh when the dir has no
+rem checkpoint, so the first launch builds the architecture from deploy\train.args.)
+set "CKPT=%REPO%\checkpoints-v4"
 
 rem Create the lineage dir up front: the dashboard (started below, before the trainer)
 rem refuses a non-existent --ckpt-dir, and on a fresh run the trainer hasn't made it yet.
@@ -51,20 +49,6 @@ if not exist "%CKPT%" mkdir "%CKPT%"
 rem A TEARDOWN leftover from a session that died before consuming it is not ours
 rem to honor -- same hygiene the trainer applies to a stale STOP.
 if exist "%CKPT%\TEARDOWN" del "%CKPT%\TEARDOWN"
-
-rem An EMPTY v3 lineage seeds itself: bootstrap_v3 writes latest.pt with the actor
-rem warm-started from checkpoints-v2\best.pt (fresh public critic + parity aux),
-rem then the trainer below simply --resume's it. If the bootstrap can't run (no v2
-rem best.pt on this box), fall through: --resume on an empty dir cold-starts from
-rem the deploy\train.args architecture instead -- valid, just without the warm start.
-if not exist "%CKPT%\latest.pt" (
-    echo [fishrl-pc] no checkpoint in %CKPT% -- seeding the v3 warm start from
-    echo             checkpoints-v2\best.pt via fishrl.train.bootstrap_v3 ...
-    "%PY%" -m fishrl.train.bootstrap_v3 --src "%REPO%\checkpoints-v2\best.pt" --out "%CKPT%"
-    if not exist "%CKPT%\latest.pt" (
-        echo [fishrl-pc] bootstrap failed -- COLD fresh start from deploy\train.args instead.
-    )
-)
 
 start "fishrl dashboard" /min powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO%\deploy\fishrl-serve.ps1" -CkptDir "%CKPT%"
 rem Win-rate panels while the session trains: waits for the trainer (trainer.lock),
@@ -118,7 +102,7 @@ rem now is useful (the checkpoint is final; the next session evaluates it anyway
 rem end it with the session.
 echo.
 echo [fishrl-pc] trainer exited; stopping the eval panel...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*parallel_panel*' -and $_.CommandLine -like '*checkpoints-v3*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*parallel_panel*' -and $_.CommandLine -like '*checkpoints-v4*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 rem The dashboard's "End training session" drops a TEARDOWN marker next to the
 rem STOP file: it asks for the WHOLE session to close, not just the trainer.
@@ -138,6 +122,6 @@ exit /b 0
 :teardown
 del "%CKPT%\TEARDOWN"
 echo [fishrl-pc] full teardown requested from the dashboard; closing it too...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*fishrl.serve*' -and $_.CommandLine -like '*checkpoints-v3*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*fishrl.serve*' -and $_.CommandLine -like '*checkpoints-v4*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 echo [fishrl-pc] session ended; the trainer checkpointed to %CKPT%\latest.pt.
 exit /b 0

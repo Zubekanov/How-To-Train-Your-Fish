@@ -66,22 +66,20 @@ REMOTE_ZIP = "/tmp/fishrl_relay.zip"                   # server-side scratch, bo
 # The relay moves latest.pt in BOTH directions, so if the two checkouts encode the game
 # differently the checkpoint is not portable: a pull would import an unloadable checkpoint over
 # this machine's run, and a handback would break the remote's service the moment it resumes.
-# The deckout clock (OBS_DIM 6494 -> 6497) is exactly such a change, and nothing here caught it:
-# preflight only ever checked that the remote had `fishrl.train.ownership`.
+# The observation layout fingerprint (encoder.LAYOUT_ID, a hash of every field and
+# its width) catches any change to the encoding, including ones that keep the widths.
 #
 # Printed as bare ints so the expression survives the outer single-quoting of the ssh command.
-_DIMS_PY = ("from fishrl.obs.encoder import OBS_DIM;"
-            "from fishrl.data.features import GOD_DIM, PUB_DIM;"
+_DIMS_PY = ("from fishrl.obs.encoder import OBS_DIM, CRITIC_DIM, LAYOUT_ID;"
             "from fishrl.spaces.action_space import N;"
-            "print(OBS_DIM, GOD_DIM, PUB_DIM, N)")
-_DIM_NAMES = ("OBS_DIM", "GOD_DIM", "PUB_DIM", "action_space.N")
+            "print(OBS_DIM, CRITIC_DIM, N, int(LAYOUT_ID, 16))")
+_DIM_NAMES = ("OBS_DIM", "CRITIC_DIM", "action_space.N", "LAYOUT_ID")
 
 
 def local_dims() -> tuple:
-    from fishrl.data.features import GOD_DIM, PUB_DIM
-    from fishrl.obs.encoder import OBS_DIM
+    from fishrl.obs.encoder import CRITIC_DIM, LAYOUT_ID, OBS_DIM
     from fishrl.spaces.action_space import N
-    return (OBS_DIM, GOD_DIM, PUB_DIM, N)
+    return (OBS_DIM, CRITIC_DIM, N, int(LAYOUT_ID, 16))
 
 
 def feature_refusal(local: tuple, remote: tuple, host: str, unit: str) -> str | None:
@@ -96,8 +94,7 @@ def feature_refusal(local: tuple, remote: tuple, host: str, unit: str) -> str | 
             f"        cannot be loaded by the other. Pulling would import an unloadable run\n"
             f"        over this machine's; handing back would break '{unit}' on {host} the\n"
             f"        moment it resumes.\n"
-            f"        Fix: git pull on whichever side is behind. If the OBSERVATION changed,\n"
-            f"        the checkpoint must also be migrated (e.g. fishrl.train.migrate_clock).")
+            f"        Fix: git pull on whichever side is behind.")
 
 
 class Ssh:

@@ -5,7 +5,7 @@ status/eval lines: a dump of every datapoint so far, for offline plotting. It is
 TWO independent processes, each owning ONE array:
 
   * the trainer appends a record to ``"reports"`` at each status report (losses, calibration,
-    guesser MAE, and inline win-rates when those are enabled);
+    and inline win-rates when those are enabled);
   * the eval service appends to ``"evals"`` at each win-rate panel.
 
 Both do a read-modify-write of the whole file, so they coordinate with an exclusive ``flock``

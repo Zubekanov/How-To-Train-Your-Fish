@@ -1,4 +1,4 @@
-"""Loss functions for the policy, critic, and auxiliary heads."""
+"""Loss functions for the policy and critic heads."""
 from __future__ import annotations
 
 import torch
@@ -28,7 +28,3 @@ def outcome_bce(logit, y_p1, valid):
     w = valid.sum().clamp(min=1.0)
     return (per * valid).sum() / w
 
-
-def guesser_poisson(pred_counts, target_counts):
-    """Poisson NLL for non-negative expected counts (log_input=False)."""
-    return Fn.poisson_nll_loss(pred_counts, target_counts, log_input=False, reduction="mean")

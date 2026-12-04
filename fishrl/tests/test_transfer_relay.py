@@ -10,19 +10,17 @@ from fishrl.train import checkpoint as ckpt
 from fishrl.train import ownership as o
 from fishrl.train.config import Config
 from fishrl.train.locks import hold_lockfile, unlock
-from fishrl.train.train_loop import _model_state, build_models
+from fishrl.train.train_loop import _arch_record, _model_state, build_models
 from fishrl.transfer import export, import_run
 
 
 @pytest.fixture(scope="module")
 def payload():
-    cfg = Config(seed=0)
+    cfg = Config(seed=0, d_model=32, tf_layers=1, tf_heads=2, ctx_dim=64, critic_hidden=(32, 32))
     m, frozen = build_models(cfg), build_models(cfg)
     return {
         "format": ckpt.FORMAT,
-        "config": {"seed": cfg.seed, "encoders": {n: cfg.enc_for(n)
-                   for n in ("actor", "critic", "guesser", "public")},
-                   "use_belief": cfg.use_belief, "critic_hidden": cfg.critic_hidden},
+        "config": _arch_record(cfg),
         "done": 5, "elapsed": 60.0, "frozen_it": 5, "warmup_done": True,
         "models": _model_state(m), "frozen": _model_state(frozen),
         "optim": {}, "rng": {},

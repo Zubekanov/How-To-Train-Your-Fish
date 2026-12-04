@@ -49,8 +49,7 @@ from fishrl.train.scenarios.surgery import make_engine_heuristic
 # for a given seed is IDENTICAL whichever mode rolls (mode only flips is_ai),
 # and (b) the trainer can recompute the mode from the game seed alone
 # (`selfplay_mode`) for per-mode telemetry — no worker report-back needed.
-# Process-global, set from Config at trainer init + pcollect._winit (the
-# set_text_change_mode pattern).
+# Process-global, set from Config at trainer init + pcollect._winit.
 _SELFPLAY_FRAC = 0.0
 
 

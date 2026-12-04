@@ -10,12 +10,12 @@ from __future__ import annotations
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.state import MODAL_SPELLS
 from fishrl.spaces import action_space as A
+from fishrl.spaces.candidates import single_list
 
 
 def apply_atomic(g, viewer: str, action: int) -> bool:
     """Apply one atomic action for `viewer` against the current pending decision."""
     pend = g.pending
-    ctx = pend.context or {}
     t = pend.type
     name, i = A.decode(action)
     hand = g.players[viewer].hand
@@ -60,23 +60,19 @@ def apply_atomic(g, viewer: str, action: int) -> bool:
     elif t == "choose_targets":
         if name == "TARGET_CANCEL":
             return E.complete_targets(g, viewer, [], cancel=True)
-        return E.complete_targets(g, viewer, [ctx["legal"][i]])
+        return E.complete_targets(g, viewer, [single_list(g, pend)[i]])
     elif t == "choose_graveyard":
-        # pick_list = the SAME ordering the mask was built over (name-sorted when
-        # the obs_ctx pack is on) -- shared so mask and apply cannot drift
-        from fishrl.spaces.masking import pick_list
-        pick = None if name == "PICK_NONE" else pick_list(g, t, ctx)[i]
+        pick = None if name == "PICK_NONE" else single_list(g, pend)[i]
         return E.complete_graveyard_choice(g, viewer, pick)
     elif t == "search_library":
-        from fishrl.spaces.masking import pick_list
-        pick = None if name == "PICK_NONE" else pick_list(g, t, ctx)[i]
+        pick = None if name == "PICK_NONE" else single_list(g, pend)[i]
         return E.complete_library_search(g, viewer, pick)
     elif t == "put_from_hand":
-        pick = None if name == "PICK_NONE" else ctx["eligible"][i]
+        pick = None if name == "PICK_NONE" else single_list(g, pend)[i]
         return E.complete_put_from_hand(g, viewer, pick)
     elif t == "name_card":
-        return E.complete_name_card(g, viewer, ctx["names"][i])
+        return E.complete_name_card(g, viewer, single_list(g, pend)[i])
     elif t == "order_triggers":
-        return E.place_trigger(g, viewer, ctx["triggers"][i]["stack_id"])
+        return E.place_trigger(g, viewer, single_list(g, pend)[i]["stack_id"])
 
     raise ValueError(f"unhandled atomic action {name} for pending {t}")

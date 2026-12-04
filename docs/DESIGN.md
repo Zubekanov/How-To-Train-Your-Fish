@@ -19,6 +19,12 @@ claims stay checkable — if this doc and the code disagree, the code wins and t
 > snapshots (`--league-every`), `--ent-start` (the "no CLI flag" trap below is
 > fixed), and the PAY_KINDS-only `critic_consistency` era (lam 10→25).
 
+> **v4 (branch `v4`).** A fresh-start rebuild replaces the observation (1.11), the
+> front-end encoders (1.12), the critic's view (1.5), the belief channel (1.7: the
+> bookkeeper stays, the guesser and the public estimator are gone), the optimizer
+> setup and the checkpoint payload (3.6). [Part 6](#part-6) describes v4; Parts 1-5
+> remain the record of v1-v3, which load only from `main`.
+
 **Contents**
 - [Part 0 — The game, and why it is an interesting RL problem](#part-0)
 - [Part 1 — Theory and techniques](#part-1)
@@ -26,6 +32,7 @@ claims stay checkable — if this doc and the code disagree, the code wins and t
 - [Part 3 — Telemetry reference](#part-3)
 - [Part 4 — Traps for telemetry consumers](#part-4)
 - [Part 5 — The current run](#part-5)
+- [Part 6 — v4: card tokens, transformer backbone, pointer head](#part-6)
 
 ---
 
@@ -1058,6 +1065,191 @@ Known-open items, none approved:
 - **Cyclical entropy re-heat** — implemented, off. Enable if the run stalls
   (`--ent-reheat-period 150000 --ent-reheat-peak 0.015`).
 - Belief on/off win-rate ablation; an `it=0` eval to capture the untrained baseline.
+
+---
+
+<a name="part-6"></a>
+## Part 6 — v4: card tokens, transformer backbone, pointer head
+
+v4 is a fresh start, built from a review of the v3 stack's observability blind spots
+and systems costs. The guiding constraint: every fact a decision depends on must be
+*visible* as an explicit field (not left to inference), and every slot action must
+be scored from the card it refers to.
+
+### 6.1 Observation
+
+One token format serves both views (`obs/encoder.py`):
+
+```
+[T_CARD = 95 card tokens x CARD_F] [globals] [index map (actor only)]
+```
+
+Tokens are packed on the CPU: occupied cards only, zone by zone in priority order
+(own hand, own battlefield, stack top-first, opponent battlefield, opponent hand,
+known library, decision candidates, exile, graveyard), each carrying its zone as a
+one-hot field. The pool is 80 physical cards with no tokens, so with up to six
+stack-ability duplicates and a few off-table candidates 95 never truncates in
+practice; if it would, the value-ordered graveyard tail goes first. The model adds a
+[CLS] token (sequence length 96). Packing on the CPU keeps every tensor shape static,
+which the CUDA-graph inference server needs.
+
+What a token carries that v3 rows did not:
+
+| Fact | v3 | v4 field |
+|---|---|---|
+| Which blocker blocks which attacker | not encoded | `atk_id` on attackers, matching `blocks` on blockers |
+| Which stack object targets which card | top four only, via a side pack | `stk_id` on stack tokens (depth from top, six deep), matching `tgt_by` on targets |
+| Spell vs triggered vs activated; modal choice | not encoded | `stk_kind`, `stk_mode` |
+| Permanent vs until-end-of-turn text change | one "altered" bit | `txt_perm`, `txt_eot` |
+| Phased out | not encoded | `phased` |
+| Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom) |
+| Land played this turn | not encoded | `land_played` global per player |
+| The acting seat's in-progress compound arrangement | builder progress scalar | `placed_a`/`placed_b`, `place_pos`, `focus`, pending blocks |
+
+The index map holds, for each slot action family (hand slot i, battlefield slot i,
+PICK_SINGLE k, PICK_A k, PICK_B k), the token that action refers to (-1 = none), plus
+a name-vocabulary index per PICK_SINGLE k for `name_card`. The candidate lists come
+from one shared contract (`spaces/candidates.py`) used by the mask, the action
+application, the compound builder and the encoder, so the four cannot drift.
+
+Visibility is enforced in the encoder, not left to a view helper: the opponent's
+unseen hand cards are identity-free tokens, unknown library cards are absent, and
+the opponent's decision context is hidden (only the pending type and whose decision
+it is are public; Fact or Fiction piles are face up and shown).
+
+The critic view is p1-oriented, sees both hands and every pending decision's
+context, has no library tokens, and carries exact per-name library counts in its
+globals. The actor's globals carry the bookkeeper belief and unseen-pool counts.
+
+Storage is fp16 (index-map integers are exact). The layout is a pure function of
+`obs/encoder.py` (no process-wide switches); `LAYOUT_ID`, a hash of every field and
+width, is saved in each checkpoint and loaders refuse a mismatch.
+
+### 6.2 Model
+
+`models/backbone.py`, shared architecture (separate weights) for actor and critic:
+
+1. **Card encoder**: name embedding (a bias-free linear over the one-hot) plus a
+   feature MLP (GELU), summed, LayerNorm; padding tokens zeroed.
+2. **[CLS]** projected from the globals.
+3. **Pre-LN transformer blocks** (`--tf-layers`, SDPA). The attention mask is the key
+   padding mask plus a learned per-head, per-layer scalar on each of four relational
+   incidence matrices read off the link fields: stack object -> its target, target ->
+   stack object, blocker -> attacker, attacker -> blocker. [CLS] is always a valid
+   key, so an all-zero pad row still attends to something and never yields NaN.
+4. **Context**: per-zone masked mean and max pooling (max via `scatter_reduce` over
+   zone ids, no (B, T, Z, d) broadcast), [CLS] and the globals through a residual MLP.
+
+**Pointer head** (`models/policy.py`): hand-slot actions (play, alternative cost,
+cycle) read the hand card's token; land-tap and ability actions the permanent's
+token; PICK_SINGLE / PICK_A / PICK_B the candidate's token; `name_card` the name
+embedding row. Each family's head is an MLP over `k(token) + q(context)` shared
+across slots, so a slot index carries no meaning of its own. All other actions are a
+linear head on the context. Logits are cast to fp32 before masking with -1e9, so
+masked entries underflow to exactly zero probability and entropy stays clean.
+
+**Critic** (`models/estimators.py`): backbone context -> trunk (`--critic-hidden`)
+-> value logit and deckout-winner aux logit, both on the trunk's last hidden layer.
+
+### 6.3 Training
+
+- **Separate optimizers** for actor and critic (Adam), each with its own gradient
+  clip, on a shared schedule: linear warmup over `--lr-warmup-iters`, then optional
+  cosine decay to `--lr-min-frac` by `--lr-decay-iters`. The schedule is re-asserted
+  every iteration, so resuming with a new peak LR takes effect immediately.
+- **Actor minibatches cover choice steps only** (more than one legal action). A
+  forced step has logp 0 and no gradient; including it diluted minibatches,
+  entropy and clip fraction by about a quarter. The critic trains on every step.
+  Advantages are normalised over choice steps.
+- **Consistency pairs** (`--critic-consistency`) are adjacent same-seat steps within
+  a turn where the first is a mana-payment step (the in-pay global), sampled in
+  fixed-size chunks per minibatch so no host sync is needed.
+- **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
+  accumulated on the device with one host sync per update, and the
+  gradient-noise-scale probe only every `--gns-every` iterations.
+- **Recalibration**: the actor LR, entropy schedule and clip values are NOT carried
+  over from v3. Choice-only minibatches raise the per-step entropy and clip-fraction
+  baselines by about 1.3x, and the new architecture has a different gradient scale,
+  so these are set by short calibration runs before a long run.
+
+### 6.4 Telemetry changes
+
+Report rows drop the guesser, public-estimator, privileged/public calibration and
+KL-teacher fields. They add `grad_norm_actor`, `grad_norm_critic` and `lr_scale`;
+ticks add the same plus `clip_frac`. The checkpoint payload is `format: 2`:
+`models` and `frozen` hold `actor` and `critic`, `optim` holds `actor` and `critic`,
+and `config` holds the architecture keys (`d_model`, `tf_layers`, `tf_heads`,
+`ctx_dim`, `critic_hidden`, `text_change_mode`, `critic_deckout_aux`), `seed` and
+`layout_id`.
+
+### 6.5 Test gates
+
+- `tests/test_obs_aliasing.py`: pairs of states differing in one decision-relevant
+  fact are told apart through the field meant to carry it; facts a seat cannot know
+  leave its observation unchanged.
+- `tests/test_index_map.py`: over random self-play, every legal slot action resolves
+  to an occupied token showing the right card (or the right name index).
+- `tests/test_gradient_gate.py`: at initialisation, for 0, 1 and 2 transformer
+  layers, each slot logit is more sensitive to its own card's token than to any
+  competing candidate's.
+- `tests/test_fastenc_equivalence.py`: the C row encoder matches the Python path,
+  row by row and on whole observations.
+
+### 6.6 Throughput gate
+
+End-to-end iterations per hour on the Linux dev box (16 collector workers, pipelined
+collection, RTX 3060 12 GB), real `deploy/train.args` regime, fresh nets, league
+pre-filled with 8 frozen past-selves so the full opponent mix (self, past-selves
+on CPU, heuristic ladder, scenarios) is live from iteration 1. 40 iterations,
+first 10 discarded, 29 timed. v4 rows use the default d=128, 4 heads, ctx 512.
+
+| rung | it/h | s/iter | update s/iter | trainer waits on collect | worker gap/play (s) |
+|---|---|---|---|---|---|
+| 0: v3 (`main`), infer server | 1776 | 2.03 | - | 0.21 | 0.85 / 1.12 |
+| 0: v3, no server | 1704 | 2.11 | - | 0.28 | 0.66 / 1.44 |
+| 1: v4, 0 layers | 2353 | 1.53 | 0.91 | 0.47 | 0.53 / 1.10 |
+| 2: v4, 1 layer | 1422 | 2.53 | 1.96 | 0.28 | 1.04 / 1.49 |
+| 3: v4, 2 layers | 1082 | 3.33 | 2.88 | 0.20 | 1.69 / 1.69 |
+| 3: v4, 2 layers, `--compile` | 1348 | 2.67 | 2.09 | 0.25 | 1.65 / 1.57 |
+
+v4 rows use the inference server. Reading it:
+
+- Collection is not the bottleneck at any v4 depth: worker play time per task stays
+  at 1.1-1.7 s while worker gap (idle, waiting for the next iteration) grows with
+  depth, and at 2 layers the trainer waits on collection for 20% of wall time. The
+  cost of depth is the PPO update on the GPU (4 actor epochs over ~3.8k choice
+  rows, 1 critic epoch over ~5.2k rows, 96 tokens each). Frozen past-selves on CPU
+  are therefore not the constraint; serving them on the GPU would not move this.
+- At 0 layers v4 is faster than v3; each transformer layer then adds ~1 s of
+  update per iteration in eager mode.
+- `--compile` (inductor, dynamic batch dimension) takes ~40 s to compile once, then
+  cuts the update ~30%. It needs Triton: on Windows that is the separate
+  `triton-windows` package, so it is off by default and untested on the training PC.
+- Remaining levers on the update: fewer `ppo_epochs`, a larger `minibatch`, or a
+  smaller `d_model`/`ctx_dim`.
+
+Profiling the update on a captured batch found three costs that shape the code:
+
+- `name_vectors` is a one-hot through the name `Linear`, not a row gather. The
+  gather's backward scatters B x 64 rows into the 20-row table with contended
+  atomics: 37 ms per 1024-row minibatch, 18% of the update.
+- The relational attention bias is one batched GEMM, `(B, H, 4) @ (B, 4, L*L)`,
+  contiguous by construction. The fused SDPA kernels require the mask's last dim
+  at stride 1; an einsum to `bhij` leaves the head dim innermost, which silently
+  drops attention to the math kernel (4-5x slower), and summing four broadcast
+  `(B, H, L, L)` fp32 terms instead costs as much again in elementwise traffic.
+- Inductor's matmul shape padding guards on batch-size thresholds (129, 513); with
+  ragged tail minibatches every crossing recompiled (~20 s), so `shape_padding` is
+  off when compiling.
+
+The value pass after collection runs in 2048-row chunks under bf16: at 8192 rows
+one FFN activation of the transformer critic is ~1.5 GiB and ran the 12 GB card out
+of memory.
+
+Rung 0 needed a bench-only patch on `main`: fresh v3 nets hit a game state where
+the actor emits NaN probabilities (deterministic per seed, with or without the
+inference server). The production v3 lineage always resumed from trained weights
+and never met it; v4 does not share that code.
 
 ---
 

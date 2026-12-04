@@ -9,6 +9,7 @@ import os
 import pytest
 import torch
 
+from fishrl.obs.encoder import LAYOUT_ID
 from fishrl.train import checkpoint as ckpt
 from fishrl.train.config import Config
 from fishrl.train.train_loop import _rng_state, _set_rng_state, build_models, train
@@ -47,9 +48,12 @@ def _cfg(**kw) -> Config:
     # Aggressively tiny so the suite stays fast: short games, one warmup/collect game, and a
     # huge report interval so only ONE final win-rate panel runs per train() call (the panel
     # is the expensive part). checkpoint_every_seconds=0 still saves latest.pt every iter.
+    # lr_warmup_iters=0 keeps the optimiser LR at exactly lr_actor / lr_critic.
     base = dict(warmup_games=1, warmup_epochs=1, games_per_iter=1, minibatch=128,
                 max_decisions=20, report_winrate_games=1,
-                report_every_seconds=1e9, checkpoint_every_seconds=0.0)
+                report_every_seconds=1e9, checkpoint_every_seconds=0.0,
+                d_model=32, tf_layers=1, tf_heads=2, ctx_dim=64, critic_hidden=(32, 32),
+                lr_warmup_iters=0, amp=False, gns_every=0)
     base.update(kw)
     return Config(**base)
 
@@ -83,34 +87,36 @@ def test_archives_are_permanent_and_survive_milestone_pruning(tmp_path):
 
 
 def test_config_from_checkpoint_lr_and_league_every():
-    """lr_ppo / league_every are runtime knobs: legacy checkpoints (no keys) fall
-    back to the defaults, and CLI-derived overrides win -- the plumbing behind
-    --lr-ppo / --league-every being resume-tunable."""
-    from fishrl.train.train_loop import config_from_checkpoint
-    cd = {"encoders": {"actor": "flat", "critic": "flat"}}
+    """lr_actor / lr_critic / league_every are runtime knobs: the saved config does
+    not pin them (they fall back to the defaults), and CLI-derived overrides win --
+    the plumbing behind them being resume-tunable."""
+    from fishrl.train.train_loop import _arch_record, config_from_checkpoint
+    cd = _arch_record(Config(lr_actor=1e-5, league_every=4))
     cfg = config_from_checkpoint(cd)
-    assert cfg.lr_ppo == pytest.approx(3e-4)
+    assert cfg.lr_actor == pytest.approx(3e-4) and cfg.lr_critic == pytest.approx(3e-4)
     assert cfg.league_every == 1
-    cfg2 = config_from_checkpoint(cd, lr_ppo=1.5e-4, league_every=8)
-    assert cfg2.lr_ppo == pytest.approx(1.5e-4)
+    cfg2 = config_from_checkpoint(cd, lr_actor=1.5e-4, lr_critic=1e-4, league_every=8)
+    assert cfg2.lr_actor == pytest.approx(1.5e-4) and cfg2.lr_critic == pytest.approx(1e-4)
     assert cfg2.league_every == 8
 
 
 @slow
-def test_resume_reasserts_lr_ppo_onto_loaded_optimizer(tmp_path):
-    """The optimizer state_dict carries the launch-time LR; a resume must re-assert
-    the config's lr_ppo onto the loaded param_groups (otherwise --lr-ppo is inert
-    on every resumed lineage -- the 300h-at-3e-4 trap)."""
+def test_resume_reasserts_lr_onto_loaded_optimizers(tmp_path):
+    """The optimizer state_dicts carry the launch-time LRs; a resume must re-assert
+    the config's lr_actor / lr_critic onto the loaded param_groups (otherwise the LR
+    flags are inert on every resumed lineage -- the 300h-at-3e-4 trap)."""
+    def lrs(path):
+        o = ckpt.load_checkpoint(path)["optim"]
+        return o["actor"]["param_groups"][0]["lr"], o["critic"]["param_groups"][0]["lr"]
+
     latest = ckpt.latest_path(str(tmp_path))
     cfg = _cfg(iters=1, seed=5)
     train(cfg, build_models(cfg), checkpoint_path=latest)
-    saved = ckpt.load_checkpoint(latest)["optim"]["ppo"]["param_groups"][0]["lr"]
-    assert saved == pytest.approx(cfg.lr_ppo)
+    assert lrs(latest) == (pytest.approx(cfg.lr_actor), pytest.approx(cfg.lr_critic))
 
-    cfg2 = _cfg(iters=2, seed=5, lr_ppo=1.5e-4)
+    cfg2 = _cfg(iters=2, seed=5, lr_actor=1.5e-4, lr_critic=1e-4)
     train(cfg2, build_models(cfg2), resume_path=latest, checkpoint_path=latest)
-    resumed = ckpt.load_checkpoint(latest)["optim"]["ppo"]["param_groups"][0]["lr"]
-    assert resumed == pytest.approx(1.5e-4)
+    assert lrs(latest) == (pytest.approx(1.5e-4), pytest.approx(1e-4))
 
 
 @slow
@@ -140,7 +146,9 @@ def test_resume_continues_iteration_and_restores_state(tmp_path):
     train(cfg, build_models(cfg), checkpoint_path=latest)
     p = ckpt.load_checkpoint(latest)
     assert p["done"] == 1
-    assert p["optim"]["ppo"]["state"]            # Adam moment buffers were persisted
+    assert p["optim"]["actor"]["state"]          # Adam moment buffers were persisted
+    assert p["optim"]["critic"]["state"]
+    assert p["config"]["layout_id"] == LAYOUT_ID
     assert set(p["rng"]) >= {"torch", "numpy"}
     assert p["warmup_done"] is True
 
@@ -166,7 +174,7 @@ def test_train_writes_stats_report(tmp_path):
     assert len(data["reports"]) == 1            # the final emit() appended one datapoint
     rec = data["reports"][0]
     assert rec["it"] == 1 and rec["source"] == "live"
-    for k in ("policy_loss", "critic_loss", "entropy", "gmae"):
+    for k in ("policy_loss", "critic_loss", "entropy", "critic_brier"):
         assert k in rec
     # win-rate POINT ESTIMATES are not on report rows (they live in "evals"); the
     # harvested [wins, games] counts (wr_train, since the relay work) are allowed.
@@ -177,18 +185,21 @@ def test_train_writes_stats_report(tmp_path):
 
 
 @slow
-def test_resume_rejects_encoder_mismatch(tmp_path):
+def test_resume_rejects_layout_mismatch(tmp_path):
     latest = ckpt.latest_path(str(tmp_path))
     cfg = _cfg(iters=1, seed=1)
     train(cfg, build_models(cfg), checkpoint_path=latest)
-    bad = _cfg(iters=2, seed=1, actor_encoder="entity")   # saved actor encoder was "flat"
-    with pytest.raises(ValueError, match="encoder mismatch"):
-        train(bad, build_models(bad), resume_path=latest, checkpoint_path=latest)
+    p = ckpt.load_checkpoint(latest)
+    p["config"]["layout_id"] = "000000000000"           # weights from another encoder layout
+    ckpt.save_checkpoint(latest, p)
+    cfg2 = _cfg(iters=2, seed=1)
+    with pytest.raises(ValueError, match="layout"):
+        train(cfg2, build_models(cfg2), resume_path=latest, checkpoint_path=latest)
 
 
 @slow
-def test_v3_report_row_by_turn_calibration(tmp_path):
-    """v3 rows carry BOTH by-turn calibration series: critic_turn stays the last
+def test_report_row_by_turn_calibration(tmp_path):
+    """Report rows carry BOTH by-turn calibration series: critic_turn stays the last
     batch's (the high-variance visual read), critic_turn_win aggregates every batch
     scored in the window (3 iterations here) -- so its totals can only be larger."""
     import json
@@ -197,9 +208,9 @@ def test_v3_report_row_by_turn_calibration(tmp_path):
 
     latest = ckpt.latest_path(str(tmp_path))
     # max_decisions must let games FINISH: truncated games carry no outcome (valid=0),
-    # and with none finished estimator_metrics returns {"n": 0} -> critic_turn null.
+    # and with none finished critic_metrics returns {"n": 0} -> critic_turn null.
     cfg = _cfg(iters=3, seed=5, warmup_games=0, report_winrate_games=0,
-               max_decisions=800, belief_mode="bookkeeper", critic_view="public")
+               max_decisions=800)
     train(cfg, build_models(cfg), checkpoint_path=latest)
     with open(stats_io.stats_path(str(tmp_path))) as f:
         data = json.load(f)

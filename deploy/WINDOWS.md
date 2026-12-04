@@ -144,7 +144,7 @@ crashed (the relay handed the lineage back untouched). Defenses now in the
 code: the collector's workers are replaced by a new pool every five hours
 (bounds the hour-scale allocator creep of long-lived workers), results ship zlib-packed
 (~10× smaller pickles, so no more multi-hundred-MB spikes), and a failed
-chunk is retried once after 10 s instead of killing the session. If it ever
+chunk is retried with backoff for about four minutes instead of killing the session. If it ever
 recurs, set a fixed pagefile (e.g. 32 GB) in SystemPropertiesAdvanced →
 Performance → Virtual memory.
 

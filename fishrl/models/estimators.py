@@ -2,7 +2,8 @@
 
 Same card-token backbone as the actor (separate weights) over the critic
 observation (fishrl.obs.encoder.encode_critic): p1-oriented, both hands visible,
-every pending decision's context, exact per-name library counts. The seat-frame
+every pending decision's context, exact per-name library counts, each seat's
+controller and the scenario. The seat-frame
 value used by GAE is derived from P(p1 win) by the sign convention in
 fishrl.train.advantages.
 
@@ -35,15 +36,16 @@ class Critic(nn.Module):
         self.value_head = nn.Linear(w, 1)
         self.aux_head = nn.Linear(w, 1)
 
-    def forward_with_aux(self, x: torch.Tensor):
+    def forward_with_aux(self, x: torch.Tensor, width: int | None = None):
+        """(value logit, deckout aux logit). `width`: see Backbone."""
         if x.dim() == 1:
             x = x.unsqueeze(0)
-        _h, ctx = self.backbone(x)
+        _h, ctx, _occ = self.backbone(x, width)
         z = self.trunk(ctx)
         return self.value_head(z).squeeze(-1), self.aux_head(z).squeeze(-1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward_with_aux(x)[0]                 # logit for P(p1 win)
+    def forward(self, x: torch.Tensor, width: int | None = None) -> torch.Tensor:
+        return self.forward_with_aux(x, width)[0]          # logit for P(p1 win)
 
-    def p1_winprob(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.forward(x))
+    def p1_winprob(self, x: torch.Tensor, width: int | None = None) -> torch.Tensor:
+        return torch.sigmoid(self.forward(x, width))

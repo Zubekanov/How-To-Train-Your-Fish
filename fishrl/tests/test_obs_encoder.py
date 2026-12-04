@@ -99,3 +99,33 @@ def test_determinism_same_seed():
     b = encode_observation(_opened_game(3), "p1")
     assert np.array_equal(a, b)
     assert np.array_equal(encode_critic(_opened_game(3)), encode_critic(_opened_game(3)))
+
+
+def test_critic_carries_seat_controllers_and_scenario():
+    """The critic sees who controls each seat (heuristic versions read off the
+    engine state, the rest passed per game) and the scenario; the actor sees none."""
+    from fishrl.obs import vocab as V
+    from fishrl.obs.encoder import (CRITIC_GLOBALS, TOKENS_DIM, encode_observation)
+    from fishrl.opponents.heuristic import HeuristicMatch
+
+    def ctl(vec, pid):
+        o, n = CRITIC_GLOBALS["ctl_" + pid]
+        hot = vec[TOKENS_DIM + o:TOKENS_DIM + o + n]
+        assert hot.sum() == 1.0
+        return V.CONTROLLERS[int(hot.argmax())]
+
+    def scen(vec):
+        o, n = CRITIC_GLOBALS["scenario"]
+        hot = vec[TOKENS_DIM + o:TOKENS_DIM + o + n]
+        return V.SCENARIO_NAMES[int(hot.argmax())] if hot.any() else None
+
+    g = _opened_game(3)
+    c = encode_critic(g)
+    assert (ctl(c, "p1"), ctl(c, "p2"), scen(c)) == ("learner", "learner", None)
+    c = encode_critic(g, {"p1": "past", "p2": "learner"}, "fish_war")
+    assert (ctl(c, "p1"), ctl(c, "p2"), scen(c)) == ("past", "learner", "fish_war")
+    m = HeuristicMatch(profile="heuristic_1_2")
+    m.reset(seed=0)
+    assert ctl(encode_critic(m.g), "p2") == "heuristic_1_2"
+    a = encode_observation(m.g, "p1")
+    assert np.array_equal(a, encode_observation(m.g, "p1"))   # actor unaffected

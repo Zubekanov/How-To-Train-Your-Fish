@@ -272,7 +272,7 @@ class RolloutBuffer:
         self.meta.extend(other.meta)
 
     # ── batch ──────────────────────────────────────────────────────────────────
-    def compute(self, gamma: float, lam: float, p1_adv_weight: float = 1.0) -> dict:
+    def compute(self, gamma: float, lam: float) -> dict:
         """Per-(game, seat) GAE advantages and the stacked batch tensors.
 
         Advantages run over each seat's ordered subsequence WITHIN one game: the
@@ -282,11 +282,7 @@ class RolloutBuffer:
         Forced steps (exactly one legal action) stay in the batch for GAE and the
         critic but carry no policy gradient (log pi of the only action is 0 for any
         parameters), so `has_choice` marks the rows the actor trains on, and the
-        advantage normalisation runs over those rows only.
-
-        `p1_adv_weight` (>1) scales p1-seat advantages before the normalisation,
-        steering the shared policy's capacity toward the seat the vs-heuristic
-        metric measures. 1.0 = symmetric."""
+        advantage normalisation runs over those rows only."""
         T = len(self)
         seat_p1 = self.scalar("seat")
         value = self.scalar("value").astype(np.float32)
@@ -299,10 +295,6 @@ class RolloutBuffer:
         has_choice = _host((mask != 0).sum(1) > 1) if T else np.zeros(0, dtype=np.bool_)
         in_pay = _host(x_act[:, OBS_IN_PAY] > 0.5) if T else np.zeros(0, dtype=np.bool_)
         adv = np.zeros(T, dtype=np.float32)
-        # raw seat-frame lambda-return (adv + V, BEFORE the p1 weight and the
-        # normalisation) in the p1 frame: the critic's bootstrapped target for
-        # Config.critic_td_mix. Lives in [-1, 1] like the outcome it blends with.
-        ret_p1 = np.zeros(T, dtype=np.float32)
         # index of the next decision of the SAME seat in the SAME game with no opponent
         # decision in between (steps are appended in decision order), when THIS step
         # is a mana-payment step; else -1. Paying a cost is information-free
@@ -319,14 +311,11 @@ class RolloutBuffer:
             last = idxs[-1]
             rewards[-1] = seat_outcome(winners[last], seat)
             bootstrap = values[-1] if truncated[last] else 0.0
-            a, ret = gae(values, rewards, gamma, lam, bootstrap=bootstrap)
+            a, _ret = gae(values, rewards, gamma, lam, bootstrap=bootstrap)
             ia = np.asarray(idxs)
-            ret_p1[ia] = (1.0 if p1 else -1.0) * ret
             nxt, here = ia[1:], ia[:-1]
             adjacent = (nxt == here + 1) & in_pay[here]
             det_next[here[adjacent]] = nxt[adjacent]
-            if p1 and p1_adv_weight != 1.0:
-                a = a * p1_adv_weight
             adv[ia] = a
         if has_choice.any():
             sel = adv[has_choice]
@@ -342,7 +331,6 @@ class RolloutBuffer:
             "action": torch.as_tensor(self.scalar("action"), dtype=torch.long),
             "old_logp": torch.as_tensor(self.scalar("logp"), dtype=torch.float32),
             "adv": torch.as_tensor(adv, dtype=torch.float32),
-            "ret_p1": torch.as_tensor(ret_p1, dtype=torch.float32),
             "det_next": torch.as_tensor(det_next, dtype=torch.long),
             "has_choice": torch.as_tensor(has_choice, dtype=torch.bool),
             # seat-frame critic value + seat sign: lets critic_metrics score the

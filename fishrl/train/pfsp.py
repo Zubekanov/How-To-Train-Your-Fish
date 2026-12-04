@@ -102,20 +102,6 @@ class PFSPLeague:
                    wr_ema=cfg.pfsp_wr_ema, anchors=anchors,
                    selves=deque(maxlen=max(0, int(cfg.league_size))))
 
-    @classmethod
-    def scenario_league(cls, cfg, names) -> "PFSPLeague":
-        """A dedicated PFSP league over the curriculum SCENARIOS (one member each,
-        `names` with a positive `scenario_weights` entry). Reuses the same priority
-        sampler + EMA win-rate as the opponent league, so within the scenario-game
-        budget each scenario is drawn by the learner's difficulty on it (``hard``
-        favours scenarios it is losing) rather than a fixed share. `scenario_weights`
-        survives as a fixed prior multiplier (and as the on/off switch via 0)."""
-        anchors = [LeagueMember(name=n, kind="scenario",
-                                weight=float(cfg.scenario_weights.get(n, 1.0)))
-                   for n in names if cfg.scenario_weights.get(n, 1.0) > 0]
-        return cls(mode=cfg.pfsp_mode, p=cfg.pfsp_p, eps=cfg.pfsp_eps,
-                   wr_ema=cfg.pfsp_wr_ema, anchors=anchors, selves=deque(maxlen=0))
-
     def add_scenarios(self, cfg, names) -> None:
         """scenarios_in_pool mode: append each positively-weighted scenario as a
         member of THIS (main) league, competing with anchors/past-selves for the
@@ -123,7 +109,7 @@ class PFSPLeague:
         cfg.scenario_boost — scenario episodes are far shorter than full games,
         so a >1 boost raises their play-count share at sub-proportional
         wall-clock cost (pool_frac still caps the whole pool slice)."""
-        boost = float(getattr(cfg, "scenario_boost", 1.0))
+        boost = float(cfg.scenario_boost)
         for name in names:
             w = float(cfg.scenario_weights.get(name, 1.0))
             if w > 0:

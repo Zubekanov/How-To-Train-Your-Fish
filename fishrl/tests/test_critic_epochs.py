@@ -34,7 +34,7 @@ def _batch(m, n=16, seed=0):
             "adv": torch.randn(n, generator=g), "has_choice": torch.ones(n, dtype=torch.bool),
             "crit": torch.rand(n, CRITIC_DIM, generator=g),
             "y_p1": (torch.rand(n, generator=g) > 0.5).float(), "valid": torch.ones(n),
-            "deckout_valid": torch.zeros(n), "ret_p1": torch.zeros(n),
+            "deckout_valid": torch.zeros(n),
             "det_next": torch.full((n,), -1, dtype=torch.long)}
 
 

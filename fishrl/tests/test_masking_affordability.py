@@ -143,13 +143,54 @@ def test_pay_mask_sole_temple_paying_uu_still_forces_sacrifice():
     assert m[A.aid("TAP_LAND", 0)] == 0
 
 
-def test_pay_mask_two_islands_both_tappable():
+def test_pay_mask_offers_one_of_two_identical_islands():
+    """Two untapped Islands are one choice: only the lower slot is offered, and the
+    other once the first is tapped."""
     g = _game()
     _put(g, "Island", "Basic Land - Island")
+    second = _put(g, "Island", "Basic Land - Island")
+    _pay_pending(g, {}, 2)
+    m = M.atomic_mask(g, "p1")
+    assert m[A.aid("TAP_LAND", 0)] == 1 and m[A.aid("TAP_LAND", 1)] == 0
+    g.objects[g.players["p1"].battlefield[0]].tapped = True
+    _pay_pending(g, {}, 1)
+    m = M.atomic_mask(g, "p1")
+    assert m[A.aid("TAP_LAND", 1)] == 1
+    assert g.players["p1"].battlefield[1] == second
+
+
+def test_pay_mask_keeps_lands_that_differ():
+    """A text-changed Island, or a different land, stays a separate choice."""
+    g = _game()
     _put(g, "Island", "Basic Land - Island")
+    bent = _put(g, "Island", "Basic Land - Island")
+    g.objects[bent].text_changes = [{"frm": "Swamp", "to": "Island", "eot": True, "turn": 1}]
+    _put(g, "Svyelunite Temple", "Land")
     _pay_pending(g, {}, 2)
     m = M.atomic_mask(g, "p1")
     assert m[A.aid("TAP_LAND", 0)] == 1 and m[A.aid("TAP_LAND", 1)] == 1
+    assert m[A.aid("TAP_LAND", 2)] == 1
+
+
+def test_priority_mask_offers_one_of_two_identical_hand_cards():
+    """Two copies of the same card in hand are one cast, unless the opponent knows
+    one of them (casting the known copy reveals less)."""
+    from fishrl.forgetful_fish.state import CardInstance
+    g = _game()
+    g.active_player = "p1"
+    g.current_step = "main1"
+    g.pending = PendingDecision(type="priority", player="p1", context={})
+    ids = []
+    for _ in range(3):
+        iid = f"Island#h{len(g.objects)}"
+        g.objects[iid] = CardInstance(instance_id=iid, name="Island",
+                                      type_line="Basic Land - Island", controller="p1",
+                                      owner="p1", entered_this_turn=False)
+        g.players["p1"].hand.append(iid)
+        ids.append(iid)
+    g.objects[ids[2]].known_by = ["p2"]
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("PLAY_HAND", i)]) for i in range(3)] == [1, 0, 1]
 
 
 # ── affordability counts only ADDRESSABLE mana (the {U}-spell strand) ──────────

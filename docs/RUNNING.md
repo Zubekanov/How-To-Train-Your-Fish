@@ -119,12 +119,14 @@ POOL opponent only, so the eval baseline stays comparable across the run.
 - `--pfsp-mode` (`hard` default | `var`) — `hard` favours opponents you lose to; `var` favours even matchups
 - `--league-size` (default 8) — length of the frozen past-self ring; 0 = anchors only
 
-### Scenario curriculum (`--scenario-frac`)
+### Scenario curriculum (`--scenario-pool`)
 
-`--scenario-frac` (default 0.0 = off; the service runs 0.3) seeds that fraction of
-each iteration's games from a short, targeted scenario start-state instead of a
-full game. Scenarios shape only the initial state + termination; reward stays
-terminal ±1. Six are registered (`fishrl/train/scenarios/`):
+`--scenario-pool` makes each registered scenario (with a positive
+`--scenario-weight`) a member of the PFSP league, so scenario games come out of the
+`--pool-frac` budget and each scenario's play rate floats with the learner's
+difficulty on it. A scenario game starts from a short, targeted start-state
+instead of a full game. Scenarios shape only the initial state + termination;
+reward stays terminal ±1. The registry (`fishrl/train/scenarios/`) includes:
 
 - `known_threat` — a card-advantage spell sits on top of the shared library; deny it (counter it or manipulate a dud on top) before the empty-handed bot draws it. Curated counter+manipulation grip.
 - `known_threat_random` — same denial test with a random 7-card grip: answer the threat (or recognise you can't) with whatever you hold.

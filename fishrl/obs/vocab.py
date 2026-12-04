@@ -37,3 +37,24 @@ PENDING_TYPES = [
 ]
 PENDING_INDEX = {t: i for i, t in enumerate(PENDING_TYPES)}
 N_PENDING = len(PENDING_TYPES)
+
+# Who controls a seat, for the critic: the learning policy, a frozen past self, the
+# scripted opponents, and each vendored heuristic AI version (read off the engine
+# state for AI-driven seats).
+CONTROLLERS = ("learner", "past", "random", "attacker") + tuple(E._HEURISTIC_PROFILES)
+CONTROLLER_INDEX = {c: i for i, c in enumerate(CONTROLLERS)}
+N_CONTROLLERS = len(CONTROLLERS)
+
+# Registered training scenarios, for the critic (a scenario's terminator changes what
+# winning means). Mirrors fishrl.train.scenarios' registry (a test pins the two);
+# listed here because the scenario package imports the env, which imports the encoder.
+SCENARIO_NAMES = (
+    "known_threat", "known_threat_random", "board_presence", "deckout", "survive_lethal",
+    "survive_lethal_vision", "survive_lethal_single", "fish_war", "response_window",
+    "response_window_bend", "protect_the_fish", "removal_in_hand", "deckout_short",
+    "deckout_with_fish", "lethal_on_board", "steer_the_top", "undoing_call", "fof_split",
+    "fof_pick", "opening_race", "hold_the_answer", "deckout_stack", "read_the_target",
+    "tutor_fetch", "arrange_the_top",
+)
+SCENARIO_INDEX = {s: i for i, s in enumerate(SCENARIO_NAMES)}
+N_SCENARIOS = len(SCENARIO_NAMES)

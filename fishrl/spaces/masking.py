@@ -89,8 +89,10 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
 
     if t == "priority":
         _priority_mask(g, viewer, m)
+        _dedupe_equivalent(g, viewer, m)
     elif t == "pay":
         _pay_mask(g, viewer, ctx, m)
+        _dedupe_equivalent(g, viewer, m)
     elif t == "choose_play_order":
         m[A.aid("PLAY_ORDER", 0)] = 1
         m[A.aid("PLAY_ORDER", 1)] = 1
@@ -113,6 +115,53 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
     elif t in ("name_card", "order_triggers"):
         _single_pick_mask(single_list(g, pend), m, allow_none=False)
     return m
+
+
+def _card_key(o) -> tuple:
+    """What makes two cards interchangeable as the object of an action: the same
+    effective text and text-change history (a change reverts differently), and the
+    same per-object state."""
+    return (o.name, o.type_line, o.oracle_text, o.mana_cost, repr(o.text_changes),
+            bool(o.tapped), bool(o.entered_this_turn), bool(o.phased_out))
+
+
+def _dedupe_equivalent(g, viewer: str, m) -> None:
+    """Keep only the lowest slot of each class of interchangeable cards, per action.
+
+    Two untapped Islands paying a cost, or two copies of Ponder in hand, are the same
+    choice; offering both made the policy spread probability (and the entropy bonus
+    reward) over a distinction that does not exist, and left their advantages to
+    noise. A hand card also keys on who knows its identity: casting the copy the
+    opponent has seen reveals less."""
+    me = g.players[viewer]
+    obj = g.objects
+    hand = me.hand[:A.HAND]
+    hkeys = [_card_key(obj[iid]) + (frozenset(obj[iid].known_by or ()),) for iid in hand]
+    bf = me.battlefield[:A.BF]
+    bkeys = [_card_key(obj[iid]) for iid in bf]
+    for fam in ("PLAY_HAND", "PLAY_HAND_ALT", "CYCLE_HAND"):
+        seen = set()
+        for i, k in enumerate(hkeys):
+            a = A.aid(fam, i)
+            if m[a]:
+                if k in seen:
+                    m[a] = 0
+                seen.add(k)
+    seen = set()
+    for i, k in enumerate(bkeys):
+        a = A.aid("TAP_LAND", i)
+        if m[a]:
+            if k in seen:
+                m[a] = 0
+            seen.add(k)
+    for j in range(A.ABIL_SLOTS):
+        seen = set()
+        for i, k in enumerate(bkeys):
+            a = A.aid("ACTIVATE", i * A.ABIL_SLOTS + j)
+            if m[a]:
+                if k in seen:
+                    m[a] = 0
+                seen.add(k)
 
 
 def _single_pick_mask(items, m, *, allow_none: bool) -> None:

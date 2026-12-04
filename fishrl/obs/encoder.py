@@ -8,7 +8,8 @@ Two views share one card-token format:
     the seat's own decisions (plus Fact or Fiction, which is played face up).
   * critic (:func:`encode_critic`) -- p1-oriented, both hands fully visible, every
     pending decision's context, no library tokens (exact per-name library counts
-    ride in the globals instead).
+    ride in the globals instead), plus who controls each seat (learner, past self,
+    scripted, which heuristic version) and the training scenario, if any.
 
 Vector layout: ``[T_CARD card tokens x CARD_F] [globals] [index map (actor only)]``.
 
@@ -22,8 +23,8 @@ first. The model appends a [CLS] token (sequence length 96).
 
 The index map tells the model which token each slot-indexed action refers to:
 hand slot i, battlefield slot i, PICK_SINGLE k, PICK_A k, PICK_B k (-1 = none), plus
-a name-vocabulary index per PICK_SINGLE k for ``name_card`` (scored against the name
-embedding, not a token). Integers this small are exact in fp16 storage.
+a name-vocabulary index per PICK_SINGLE k < N_NAMES for ``name_card`` (scored from
+the name embedding, not a token). Integers this small are exact in fp16 storage.
 
 Relational facts are explicit token fields rather than left to inference: attacker
 link ids on attackers and the matching ids on their blockers, a depth-from-top id
@@ -93,13 +94,19 @@ _COMMON = [("me", _PER_PLAYER), ("opp", _PER_PLAYER),
            ("turn", 1), ("active_me", 1), ("priority_me", 1), ("library", 1),
            ("stack_depth", 1), ("graveyard", 1), ("exile", 1),
            ("step", V.N_STEPS), ("combat", 4), ("pending", V.N_PENDING), ("pending_me", 1),
-           ("pay", 4), ("builder", 1), ("clock", 3)]
-ACTOR_GLOBALS, ACTOR_G = _layout(_COMMON + [("belief", V.N_NAMES), ("unseen", V.N_NAMES)])
-CRITIC_GLOBALS, CRITIC_G = _layout(_COMMON + [("lib_counts", V.N_NAMES)])
+           ("pay", 4), ("clock", 3)]
+ACTOR_GLOBALS, ACTOR_G = _layout(_COMMON + [("builder", 1), ("belief", V.N_NAMES),
+                                            ("unseen", V.N_NAMES)])
+# The critic is privileged: it also sees who controls each seat and which scenario
+# (if any) the game is, since both change what a board is worth.
+CRITIC_GLOBALS, CRITIC_G = _layout(_COMMON + [("lib_counts", V.N_NAMES),
+                                              ("ctl_p1", V.N_CONTROLLERS),
+                                              ("ctl_p2", V.N_CONTROLLERS),
+                                              ("scenario", V.N_SCENARIOS)])
 
 # ── index map (actor only) ───────────────────────────────────────────────────
 INDEX_FIELDS, INDEX_DIM = _layout([("hand", A.HAND), ("bf", A.BF), ("single", A.PICK_K),
-                                   ("a", A.CMP_K), ("b", A.CMP_K), ("name", A.PICK_K)])
+                                   ("a", A.CMP_K), ("b", A.CMP_K), ("name", V.N_NAMES)])
 
 TOKENS_DIM = T_CARD * CARD_F
 OBS_DIM = TOKENS_DIM + ACTOR_G + INDEX_DIM
@@ -110,7 +117,8 @@ CRITIC_DIM = TOKENS_DIM + CRITIC_G
 def _layout_id() -> str:
     import hashlib
     spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD,
-                 V.CARD_NAMES, V.STEPS, V.PENDING_TYPES, ZONES, MODE_VOCAB))
+                 V.CARD_NAMES, V.STEPS, V.PENDING_TYPES, ZONES, MODE_VOCAB,
+                 V.CONTROLLERS, V.SCENARIO_NAMES))
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
 
 
@@ -304,7 +312,7 @@ def _write_player(g_vec, off: int, g, pid: str) -> None:
     g_vec[off + 12] = float(bool(p.land_played_this_turn))
 
 
-def _write_globals(g_vec, layout: dict, g, viewer: str, builder_progress: float) -> None:
+def _write_globals(g_vec, layout: dict, g, viewer: str) -> None:
     opp = "p2" if viewer == "p1" else "p1"
     _write_player(g_vec, layout["me"][0], g, viewer)
     _write_player(g_vec, layout["opp"][0], g, opp)
@@ -336,7 +344,6 @@ def _write_globals(g_vec, layout: dict, g, viewer: str, builder_progress: float)
             g_vec[p + 1] = sum(need.values()) / 6.0
             g_vec[p + 2] = ctx.get("generic", 0) / 6.0
             g_vec[p + 3] = 1.0
-    g_vec[layout["builder"][0]] = float(builder_progress)
     k = layout["clock"][0]
     g_vec[k], g_vec[k + 1], g_vec[k + 2] = deckout_clock(g, viewer)
 
@@ -396,7 +403,8 @@ class _Packer:
         return r
 
 
-def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: float) -> None:
+def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: float = 0.0,
+            ctl: dict | None = None, scenario: str | None = None) -> None:
     opp = "p2" if viewer == "p1" else "p1"
     obj = g.objects
     rows = out[:TOKENS_DIM].reshape(T_CARD, CARD_F)
@@ -502,13 +510,18 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
 
     gl = out[TOKENS_DIM:TOKENS_DIM + (ACTOR_G if actor else CRITIC_G)]
     layout = ACTOR_GLOBALS if actor else CRITIC_GLOBALS
-    _write_globals(gl, layout, g, viewer, builder_progress if actor else 0.0)
+    _write_globals(gl, layout, g, viewer)
     if actor:
+        gl[layout["builder"][0]] = float(builder_progress)
         belief, remaining = bookkeeper(g, viewer)
         gl[layout["belief"][0]:layout["belief"][0] + V.N_NAMES] = belief
         gl[layout["unseen"][0]:layout["unseen"][0] + V.N_NAMES] = remaining
     else:
         gl[layout["lib_counts"][0]:layout["lib_counts"][0] + V.N_NAMES] = library_counts(g)
+        for pid in ("p1", "p2"):
+            gl[layout["ctl_" + pid][0] + V.CONTROLLER_INDEX[seat_controller(g, pid, ctl)]] = 1.0
+        if scenario is not None:
+            gl[layout["scenario"][0] + V.SCENARIO_INDEX[scenario]] = 1.0
 
 
 def _candidates(g, pend, pk: _Packer, index) -> list:
@@ -553,7 +566,7 @@ def _candidates(g, pend, pk: _Packer, index) -> list:
         s0 = INDEX_FIELDS["single"][0]
         n0 = INDEX_FIELDS["name"][0]
         for k, item in enumerate(items[:A.PICK_K]):
-            if t == "name_card":
+            if t == "name_card":                  # distinct names: k < N_NAMES
                 if index is not None:
                     index[n0 + k] = V.NAME_INDEX.get(item, -1)
                 continue
@@ -644,8 +657,20 @@ def encode_observation(g, viewer: str, builder_progress: float = 0.0,
     return out
 
 
-def encode_critic(g) -> np.ndarray:
-    """The critic's CRITIC_DIM vector: p1-oriented, both hands visible."""
+def seat_controller(g, pid: str, ctl: dict | None = None) -> str:
+    """Who controls seat `pid`: the engine's heuristic AI (its profile, read off the
+    state), else `ctl[pid]` ("learner", "past", "random", "attacker"), else the
+    learner."""
+    p = g.players[pid]
+    if p.is_ai:
+        return p.ai_profile
+    return (ctl or {}).get(pid, "learner")
+
+
+def encode_critic(g, ctl: dict | None = None, scenario: str | None = None) -> np.ndarray:
+    """The critic's CRITIC_DIM vector: p1-oriented, both hands visible. `ctl` names
+    the non-engine controller of each seat (default: the learner on both) and
+    `scenario` the training scenario the game is (None: a full game)."""
     out = np.zeros(CRITIC_DIM, dtype=np.float32)
-    _encode(g, "p1", False, out, 0.0)
+    _encode(g, "p1", False, out, ctl=ctl, scenario=scenario)
     return out

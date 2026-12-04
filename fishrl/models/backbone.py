@@ -15,8 +15,11 @@ tokens, a globals block and, for the actor, a slot-to-token index map.
   4. Context g_ctx: per-zone masked mean + max of the tokens, [CLS] and the globals
      through a residual MLP.
 
-Shapes are static throughout (no data-dependent compaction), so the forward is
-CUDA-graph and torch.compile friendly.
+Tokens are front-packed, so every row's padding is a tail. ``width`` (optional)
+runs only the first `width` token slots: exact as long as no row has more occupied
+tokens than that (see token_lengths / bucket_width), and the PPO update uses it to
+skip most of the padding. Shapes are otherwise static (no data-dependent
+compaction), so the forward is CUDA-graph and torch.compile friendly.
 """
 from __future__ import annotations
 
@@ -34,6 +37,23 @@ _TGT_BY = slice(E.F["tgt_by"], E.F["tgt_by"] + E.L_STACK)
 _ATK_ID = slice(E.F["atk_id"], E.F["atk_id"] + E.L_COMBAT)
 _BLOCKS = slice(E.F["blocks"], E.F["blocks"] + E.L_COMBAT)
 _ZONE = slice(E.F_ZONE, E.F_ZONE + E.N_ZONES)
+
+
+def token_lengths(x: torch.Tensor) -> torch.Tensor:
+    """Per-row token extent (B,) long: one past the last occupied token slot (0 for
+    an empty row). `x` is a batch of flat actor or critic observations."""
+    rows = x[:, :E.TOKENS_DIM].reshape(x.shape[0], E.T_CARD, E.CARD_F)
+    occ = (rows[..., _OCC[0]] + rows[..., _OCC[1]]) > 0
+    pos = torch.arange(1, E.T_CARD + 1, device=x.device)
+    return (occ * pos).amax(1)
+
+
+def bucket_width(n: int, buckets: tuple) -> int:
+    """The smallest bucket width >= n (T_CARD past the last bucket)."""
+    for w in buckets:
+        if n <= w:
+            return int(w)
+    return E.T_CARD
 
 
 class CardEncoder(nn.Module):
@@ -95,7 +115,7 @@ class ResMLP(nn.Module):
 
 
 class Backbone(nn.Module):
-    """Flat observation -> (tokens (B, T, d), g_ctx (B, D))."""
+    """Flat observation -> (tokens (B, T, d), g_ctx (B, D), occupancy (B, T))."""
 
     N_REL = 4             # stack->target, target->stack, blocker->attacker, attacker->blocker
 
@@ -112,17 +132,20 @@ class Backbone(nn.Module):
         self.ctx = ResMLP(2 * E.N_ZONES * d + d + globals_dim, ctx_dim)
         self.ctx_dim = ctx_dim
 
-    def split(self, x: torch.Tensor):
+    def split(self, x: torch.Tensor, width: int | None = None):
         x = x.float()                                         # fp16 storage -> fp32
         B = x.shape[0]
         rows = x[:, :E.TOKENS_DIM].view(B, E.T_CARD, E.CARD_F)
+        if width is not None and width < E.T_CARD:
+            rows = rows[:, :width]
         glob = x[:, E.TOKENS_DIM:E.TOKENS_DIM + self.globals_dim]
         return rows, glob
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, width: int | None = None):
+        """(tokens (B, W, d), g_ctx (B, D), occupancy (B, W)); W = width or T_CARD."""
         if x.dim() == 1:
             x = x.unsqueeze(0)
-        rows, glob = self.split(x)
+        rows, glob = self.split(x, width)
         B = rows.shape[0]
         occ = ((rows[..., _OCC[0]] + rows[..., _OCC[1]]) > 0).to(rows.dtype)    # (B, T)
         h = self.card(rows) * occ.unsqueeze(-1)
@@ -154,7 +177,7 @@ class Backbone(nn.Module):
             1, zid.unsqueeze(-1).expand(-1, -1, h.shape[-1]), h, reduce="amax")[:, :Z]
         zmax = torch.where(zmax == neg, torch.zeros_like(zmax), zmax)          # empty zone -> 0
         pooled = torch.cat([zmean.reshape(B, -1), zmax.reshape(B, -1), cls.squeeze(1), glob], -1)
-        return h, self.ctx(pooled)
+        return h, self.ctx(pooled), occ
 
     def _bias(self, rows: torch.Tensor, occ: torch.Tensor) -> dict:
         """Key-padding mask (B, 1, L, L) and the relational incidence (B, 4, L*L)."""

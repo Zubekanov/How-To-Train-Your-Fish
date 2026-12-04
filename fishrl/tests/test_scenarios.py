@@ -11,7 +11,7 @@ import pytest
 from fishrl.env.aec_env import FishAEC
 from fishrl.env.driver import terminal_winner
 from fishrl.spaces import action_space as A
-from fishrl.train.scenarios import ScenarioEnv, sample_scenario_name, scenario_names
+from fishrl.train.scenarios import ScenarioEnv, scenario_names
 from fishrl.train.scenarios.board_presence import BoardPresenceScenario, _creatures
 from fishrl.train.scenarios.deckout import DeckoutScenario
 from fishrl.train.scenarios.known_threat import (THREAT, TOOL, KnownThreatScenario,
@@ -483,21 +483,18 @@ def test_every_scenario_seats_the_v12_heuristic():
         make_engine_heuristic(g, "p2", "heuristic_9_9")
 
 
-def test_sample_scenario_name_respects_weights():
-    rng = np.random.default_rng(0)
-    only = {"known_threat": 1.0, "board_presence": 0.0, "deckout": 0.0}
-    picks = {sample_scenario_name(only, rng) for _ in range(50)}
-    assert picks == {"known_threat"}
+def test_registry_matches_the_observation_vocabulary():
+    """The critic one-hots the scenario by obs.vocab.SCENARIO_NAMES (listed there to
+    avoid an import cycle); it must be exactly the registry, in order."""
+    from fishrl.obs.vocab import SCENARIO_NAMES
     from fishrl.train.scenarios.constructed import CONSTRUCTED
-    legacy = {"known_threat", "known_threat_random", "board_presence", "deckout",
-              "survive_lethal", "survive_lethal_vision", "survive_lethal_single"}
-    assert set(scenario_names()) == legacy | {c.name for c in CONSTRUCTED}
+    legacy = ["known_threat", "known_threat_random", "board_presence", "deckout",
+              "survive_lethal", "survive_lethal_vision", "survive_lethal_single"]
+    assert scenario_names() == legacy + [c.name for c in CONSTRUCTED]
+    assert tuple(scenario_names()) == SCENARIO_NAMES
 
 
 def test_config_default_weights_cover_every_registered_scenario():
-    # The legacy carve-out's sample_scenario_name treats a MISSING name as weight 0
-    # (excluded) while the pool path defaults it to 1.0 -- the default dict listing
-    # every registered scenario is what keeps the two modes agreeing.
     from fishrl.train.config import Config
     assert set(Config().scenario_weights) == set(scenario_names())
 

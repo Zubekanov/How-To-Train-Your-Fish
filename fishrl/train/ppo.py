@@ -7,8 +7,8 @@ The two networks share no parameters, so they are fitted by independent loops:
     them out keeps the minibatch, the entropy mean and the clip fraction about the
     decisions the policy actually makes.
   * critic -- ``cfg.critic_epochs`` passes over EVERY row (a forced step still has
-    a value target), with the deckout aux head, the td-mix target and the
-    mana-payment consistency penalty.
+    a value target), with the deckout aux head and the mana-payment consistency
+    penalty (its pairs ride in the same forward as the minibatch).
 
 All telemetry is accumulated as device tensors with one host sync at the end;
 the gradient-noise-scale probe runs only every ``cfg.gns_every`` iterations.
@@ -23,6 +23,8 @@ import numpy as np
 import torch
 
 from fishrl.models import device_of
+from fishrl.models.backbone import token_lengths
+from fishrl.obs import encoder as E
 from fishrl.obs.encoder import CRITIC_TURN
 from fishrl.train.losses import outcome_bce, ppo_actor_loss
 
@@ -58,34 +60,62 @@ def _fn(module, name: str, cfg):
         return f
     key = (id(module), name)
     if key not in _COMPILED:
-        # dynamic batch dim: minibatch and consistency-chunk sizes vary every
-        # iteration. Matmul shape padding guards on batch-size thresholds (129,
-        # 513), so every ragged tail crossing one recompiled (~20 s); off.
+        # dynamic batch dim: minibatch sizes (and the consistency pairs riding
+        # along) vary every iteration, and each token-bucket width compiles once.
+        # Matmul shape padding guards on batch-size thresholds (129, 513), so a
+        # size crossing one recompiled (~20 s); off.
         import torch._inductor.config as inductor_config
         inductor_config.shape_padding = False
         _COMPILED[key] = torch.compile(f, dynamic=True)
     return _COMPILED[key]
 
 
-def _consistency_pairs(batch, dev):
-    """(here, next) index pairs of same-seat mana-payment steps within one turn: a
-    turn change hides a draw (stochastic), so it is not a consistency pair."""
-    nxt = batch["det_next"]
-    ok = nxt >= 0
-    turn = batch["crit"][:, CRITIC_TURN].cpu()          # columns may live on the device
-    here = torch.nonzero(ok).squeeze(-1)
-    same = turn[here] == turn[nxt[here]]
-    here = here[same]
-    return here.to(dev), nxt[here].to(dev)
+def _groups(lengths: np.ndarray, buckets: tuple, minibatch: int) -> list:
+    """Rows grouped by token-length bucket: [(width, row indices), ...], narrowest
+    first. A bucket with under half a minibatch of rows joins the next wider one (a
+    wider width is always exact), so no group is a sliver."""
+    widths = sorted({int(w) for w in buckets if w < E.T_CARD}) + [E.T_CARD]
+    bid = np.searchsorted(np.asarray(widths), lengths, side="left")
+    out, carry = [], np.zeros(0, dtype=np.int64)
+    for b, w in enumerate(widths):
+        idx = np.concatenate([carry, np.flatnonzero(bid == b)])
+        if len(idx) < minibatch // 2 and b < len(widths) - 1:
+            carry = idx
+            continue
+        carry = np.zeros(0, dtype=np.int64)
+        if len(idx):
+            out.append((w, idx))
+    return out
+
+
+def _split(idx: torch.Tensor, minibatch: int, gen) -> list:
+    """A device shuffle of `idx` cut into round(n / minibatch) near-equal parts (sizes
+    known on the host: no sync)."""
+    k = max(1, round(idx.numel() / minibatch))
+    perm = idx[torch.randperm(idx.numel(), device=idx.device, generator=gen)]
+    return list(torch.tensor_split(perm, k))
+
+
+def _consistency_pairs(det_next: np.ndarray, turn: np.ndarray) -> tuple:
+    """(here, next) host index pairs of same-seat mana-payment steps within one turn:
+    a turn change hides a draw (stochastic), so it is not a consistency pair."""
+    here = np.flatnonzero(det_next >= 0)
+    nxt = det_next[here]
+    same = turn[here] == turn[nxt]
+    return here[same], nxt[same]
 
 
 def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float,
                it: int = 0) -> dict:
+    """One PPO update. Minibatches are drawn within token-length buckets
+    (cfg.token_buckets) and run at the bucket's width, so the transformer skips most
+    of the padding; the minibatch order across buckets is shuffled."""
     dev = device_of(actor)
     # minibatch permutations are drawn on the device: a per-minibatch index copied
     # up from pageable host memory blocks the host until the GPU queue drains
     gen = torch.Generator(device=dev)
     gen.manual_seed(it)
+    order_rng = np.random.default_rng(it)
     zero = torch.zeros((), device=dev)
 
     # ---- actor: choice rows only --------------------------------------------------
@@ -97,6 +127,8 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
         col = batch[name]
         return col[sel.to(col.device)].to(dev, non_blocking=True)
     xa, ma, act, old, adv = (rows(k) for k in ("x_act", "mask", "action", "old_logp", "adv"))
+    a_groups = [(w, torch.from_numpy(i).to(dev)) for w, i in
+                _groups(token_lengths(xa).cpu().numpy(), cfg.token_buckets, cfg.minibatch)]
     log_probs = _fn(actor, "log_probs", cfg)
     params_a = [p for p in actor.parameters() if p.requires_grad]
     probe = cfg.gns_every > 0 and it % cfg.gns_every == 0
@@ -105,11 +137,11 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     acc_a = None
     n_a = 0
     for epoch in range(cfg.ppo_epochs):
-        perm = torch.randperm(Ma, device=dev, generator=gen)
-        for s in range(0, Ma, cfg.minibatch):
-            mb = perm[s:s + cfg.minibatch]
+        mbs = [(w, mb) for w, idx in a_groups for mb in _split(idx, cfg.minibatch, gen)]
+        for j in order_rng.permutation(len(mbs)):
+            w, mb = mbs[j]
             with _autocast(cfg, dev):
-                logp_all = log_probs(xa[mb], ma[mb])
+                logp_all = log_probs(xa[mb], ma[mb], w)
             ploss, ent, kl, cf = ppo_actor_loss(logp_all, act[mb], old[mb], adv[mb], cfg.clip)
             loss = ploss - ent_coef * ent
             opt_actor.zero_grad(set_to_none=True)
@@ -131,51 +163,57 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     # ---- critic: every row ---------------------------------------------------------
     M = batch["crit"].shape[0]
     crit = batch["crit"].to(dev, non_blocking=True)
-    y_hard = batch["y_p1"].to(dev, non_blocking=True)
-    y = y_hard
+    y = batch["y_p1"].to(dev, non_blocking=True)
     valid = batch["valid"].to(dev, non_blocking=True)
     aux_w = float(cfg.critic_deckout_aux)
     dvalid = batch["deckout_valid"].to(dev, non_blocking=True) if aux_w > 0 else None
-    td_mix = float(cfg.critic_td_mix)
-    if td_mix > 0:
-        soft = (batch["ret_p1"].to(dev).clamp(-1.0, 1.0) + 1.0) * 0.5
-        y = (1.0 - td_mix) * y + td_mix * soft
     consist_w = float(cfg.critic_consistency)
-    pairs = _consistency_pairs(batch, dev) if consist_w > 0 else None
-    n_pairs = int(pairs[0].numel()) if pairs is not None else 0
+    lens = token_lengths(crit).cpu().numpy()
+    c_groups = _groups(lens, cfg.token_buckets, cfg.minibatch)
+    # consistency pairs ride in the group wide enough for both rows of the pair
+    here = nxt = np.zeros(0, dtype=np.int64)
+    if consist_w > 0:
+        turn = batch["crit"][:, CRITIC_TURN].cpu().numpy()
+        here, nxt = _consistency_pairs(batch["det_next"].numpy(), turn)
+    n_pairs = len(here)
+    pair_w = np.maximum(lens[here], lens[nxt]) if n_pairs else np.zeros(0, dtype=np.int64)
+    gw = np.asarray([w for w, _ in c_groups])
+    pair_g = np.minimum(np.searchsorted(gw, pair_w, side="left"), len(gw) - 1)
+    c_groups = [(w, torch.from_numpy(idx).to(dev),
+                 torch.from_numpy(np.flatnonzero(pair_g == g)).to(dev))
+                for g, (w, idx) in enumerate(c_groups)]
+    here_d, nxt_d = torch.from_numpy(here).to(dev), torch.from_numpy(nxt).to(dev)
     fwd = _fn(critic, "forward_with_aux", cfg)
     params_c = [p for p in critic.parameters() if p.requires_grad]
     acc_c = None
     n_c = 0
-    n_mb = max(1, -(-M // cfg.minibatch))
     for _epoch in range(cfg.critic_epochs):
-        perm = torch.randperm(M, device=dev, generator=gen)
-        # consistency pairs ride along in fixed-size chunks of their own shuffle, one
-        # chunk per minibatch: static shapes, no per-minibatch host sync
-        pperm = torch.randperm(n_pairs, device=dev, generator=gen) if n_pairs else None
-        chunk = -(-n_pairs // n_mb) if n_pairs else 0
-        for j, s in enumerate(range(0, M, cfg.minibatch)):
-            mb = perm[s:s + cfg.minibatch]
-            with _autocast(cfg, dev):
-                logit, aux_logit = fwd(crit[mb])
+        mbs = []
+        for w, idx, pidx in c_groups:
+            parts = _split(idx, cfg.minibatch, gen)
+            # this group's pairs, shuffled, one near-equal chunk per minibatch
+            pch = (list(torch.tensor_split(
+                pidx[torch.randperm(pidx.numel(), device=dev, generator=gen)], len(parts)))
+                if pidx.numel() else [pidx[:0]] * len(parts))
+            mbs += [(w, mb, pc) for mb, pc in zip(parts, pch)]
+        for j in order_rng.permutation(len(mbs)):
+            w, mb, pc = mbs[j]
+            k, b = pc.numel(), mb.numel()
+            rows_ = torch.cat([mb, here_d[pc], nxt_d[pc]]) if k else mb
+            with _autocast(cfg, dev):                    # one forward: minibatch + pairs
+                logit, aux_logit = fwd(crit[rows_], w)
             logit, aux_logit = logit.float(), aux_logit.float()
-            closs = outcome_bce(logit, y[mb], valid[mb])
+            closs = outcome_bce(logit[:b], y[mb], valid[mb])
             loss = closs
             aux = zero
             if aux_w > 0:
-                aux = outcome_bce(aux_logit, y_hard[mb], dvalid[mb])
+                aux = outcome_bce(aux_logit[:b], y[mb], dvalid[mb])
                 loss = loss + aux_w * aux
             consist = zero
-            if chunk:
-                pc = pperm[j * chunk:(j + 1) * chunk]
-                if pc.numel():
-                    both = torch.cat([pairs[0][pc], pairs[1][pc]])
-                    with _autocast(cfg, dev):
-                        lp, _ = fwd(crit[both])
-                    p = torch.sigmoid(lp.float())
-                    k = pc.numel()
-                    consist = ((p[:k] - p[k:]) ** 2).mean()
-                    loss = loss + consist_w * consist
+            if k:
+                p = torch.sigmoid(logit[b:])
+                consist = ((p[:k] - p[k:]) ** 2).mean()
+                loss = loss + consist_w * consist
             opt_critic.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(params_c, cfg.grad_clip_critic)
@@ -193,11 +231,11 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     out = {"policy_loss": v[0], "entropy": v[1], "approx_kl": v[2], "clip_frac": v[3],
            "grad_norm_actor": v[4], "critic_loss": v[5], "deckout_aux_loss": v[6],
            "critic_consist_loss": v[7], "grad_norm_critic": v[8],
-           "n": n_a, "n_critic": n_c, "choice_rows": Ma, "rows": M,
+           "n": n_a, "n_critic": n_c, "choice_rows": Ma, "rows": M, "consist_pairs": n_pairs,
            "gns_tr_sigma": float("nan"), "gns_g2": float("nan"), "gns_b": float("nan")}
     if g_n >= 2 and Ma > cfg.minibatch:
         e_gb2, gB2 = v[9], v[10]
-        b_mb = float(min(cfg.minibatch, Ma))
+        b_mb = Ma / g_n                                   # mean epoch-0 minibatch size
         tr_sigma = (e_gb2 - gB2) / (1.0 / b_mb - 1.0 / Ma)
         g2 = gB2 - tr_sigma / Ma
         out.update(gns_tr_sigma=tr_sigma, gns_g2=g2,

@@ -5,12 +5,9 @@ terminal win/loss reward lands close to the skill it teaches. Reward stays termi
 Public API:
   get_scenario(name)            -> cached Scenario instance (pool built once, lazily)
   scenario_names()              -> registered names
-  sample_scenario_name(w, rng)  -> weighted pick over names with weight > 0
   ScenarioEnv                   -> the FishAEC subclass that runs a scenario
 """
 from __future__ import annotations
-
-import numpy as np
 
 from fishrl.train.scenarios.base import (scenario_selfplay, selfplay_mode,
                                           set_scenario_selfplay)
@@ -44,16 +41,4 @@ def get_scenario(name: str):
     return _INSTANCES[name]
 
 
-def sample_scenario_name(weights: dict, rng: np.random.Generator) -> str:
-    """Weighted choice over registered names with positive weight (unknown names
-    ignored). Falls back to uniform over all registered names if none are positive."""
-    names = [n for n in _REGISTRY if weights.get(n, 0.0) > 0.0]
-    if not names:
-        names = scenario_names()
-        w = np.ones(len(names))
-    else:
-        w = np.array([weights[n] for n in names], dtype=float)
-    return names[int(rng.choice(len(names), p=w / w.sum()))]
-
-
-__all__ = ["ScenarioEnv", "get_scenario", "scenario_names", "sample_scenario_name"]
+__all__ = ["ScenarioEnv", "get_scenario", "scenario_names"]

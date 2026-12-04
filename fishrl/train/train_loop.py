@@ -31,13 +31,7 @@ from fishrl.train import checkpoint as ckpt
 from fishrl.train import stackprof
 from fishrl.train import stats as stats_io
 from fishrl.train import sysstats
-from fishrl.train.collector import (
-    actor_act_fn,
-    collect_games,
-    collect_heuristic_games,
-    collect_vs_opponent,
-    fill_critic_values,
-)
+from fishrl.train.collector import fill_critic_values, play_spec
 from fishrl.train.config import Config
 from fishrl.train.pfsp import SCRIPTED_KINDS, PFSPLeague
 from fishrl.train.ppo import make_optimizers, ppo_update, set_lr
@@ -174,7 +168,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                                      panel_winrates)
     from fishrl.train.warmup import warmup
     from fishrl.train.scenarios import selfplay_mode, set_scenario_selfplay
-    set_scenario_selfplay(getattr(cfg, "scenario_selfplay_frac", 0.0))
+    set_scenario_selfplay(cfg.scenario_selfplay_frac)
     m = models or build_models(cfg)
     opt_actor, opt_critic = make_optimizers(m.actor, m.critic, cfg)
 
@@ -288,19 +282,12 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # at each report. In-memory only (never serialized), so resume refills it over the
     # first few reports. Unused when cfg.pool_frac <= 0.
     league = PFSPLeague.from_config(cfg)
-    # Scenario curriculum, one of two modes:
-    #  * scenarios_in_pool — scenarios are MEMBERS of the main league, competing with
-    #    the anchors/past-selves for the pool_frac budget by PFSP difficulty; their
-    #    combined share floats instead of being pinned to scenario_frac.
-    #  * scenario_frac carve-out (legacy) — a fixed slice of each iteration sampled
-    #    from a dedicated scenario league.
-    scen_league = None
+    # Scenario curriculum (scenarios_in_pool): scenarios are MEMBERS of the main
+    # league, competing with the anchors/past-selves for the pool_frac budget by PFSP
+    # difficulty, so their combined share floats.
     if cfg.scenarios_in_pool:
         from fishrl.train.scenarios import scenario_names
         league.add_scenarios(cfg, scenario_names())   # weight x scenario_boost
-    elif cfg.scenario_frac > 0:
-        from fishrl.train.scenarios import scenario_names
-        scen_league = PFSPLeague.scenario_league(cfg, scenario_names())
     run_start = last_report = last_ckpt = time.perf_counter()
     report_n = 0                 # status reports emitted this PROCESS (league_every phase)
 
@@ -319,7 +306,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
             # League continuity across restarts: member EMAs + the past-self ring.
             # Absent in pre-persistence checkpoints (resume tolerates that).
             "league": league.state_dict(),
-            "scen_league": scen_league.state_dict() if scen_league is not None else None,
             # open report window + run-wide game counter (absent in older checkpoints:
             # resume then starts a fresh window, the old behaviour)
             "window": _window_state(),
@@ -500,11 +486,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
             f"{mean['grad_norm_critic']:.2f} lr={mean['lr_scale']:.2f} "
             "| " + calib_str + opp_str + game_str + wr_str
         )
-        # Per-scenario curriculum members (carve-out league or the main league's
-        # scenario anchors) — feeds both the stats.json report and the [scenario]
-        # log line below.
-        scen_members = (scen_league.members() if scen_league is not None
-                        else [mm for mm in league.anchors if mm.kind == "scenario"])
+        # Per-scenario curriculum members (the main league's scenario anchors) --
+        # feeds both the stats.json report and the [scenario] log line below.
+        scen_members = [mm for mm in league.anchors if mm.kind == "scenario"]
         if checkpoint_path is not None:                  # dump this datapoint to stats.json
             ckpt_dir = os.path.dirname(os.path.abspath(checkpoint_path))
             # Reports are PURE trainer metrics (no win-rates) so every row has one schema;
@@ -659,7 +643,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # registered scenario is listed (0 games shown too); win-rates are a
         # CURRICULUM signal (what to practise), not a success metric — judge real
         # progress on the vs-heuristic eval.
-        if scen_members and (cfg.scenario_frac > 0 or cfg.scenarios_in_pool):
+        if scen_members and cfg.scenarios_in_pool:
             counts = " ".join(f"{mm.name}={scen_mix.get(mm.name, 0)}"
                               for mm in scen_members)
             # WINDOW win-rates (wins/decided this report -- n in parens is the window
@@ -690,7 +674,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # so PFSP hard-mode has genuinely older selves to hold the line against.
         # The counter is per-process; a restart just re-phases the spacing.
         report_n += 1
-        if report_n % max(1, int(getattr(cfg, "league_every", 1))) == 0:
+        if report_n % max(1, int(cfg.league_every)) == 0:
             league.add_snapshot(m, done)  # add this report's policy as a past-self member
         frozen_it = done
         _checkpoint(milestone=True)      # report-time save carries a numbered milestone
@@ -726,17 +710,17 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # processes that plays each iteration's games with THIS iteration's weights.
     # 0 = the serial path below, unchanged (the ODROID service default).
     pcol = None
-    if getattr(cfg, "collect_workers", 0) > 0:
+    if cfg.collect_workers > 0:
         from fishrl.train.pcollect import CollectorStopped, ParallelCollector
         # A stop requested mid-collection (STOP file or a signal) must be seen even
         # while a recovery storm holds the collector -- not only at the loop boundary.
         _stop_now = (lambda: stop["v"] or (stop_file is not None and os.path.exists(stop_file)))
-        if os.name == "posix" and int(getattr(cfg, "shm_pool_blocks", 0) or 0) == 0:
-            depth = int(getattr(cfg, "stream_depth", 2)) if getattr(cfg, "collect_stream", False) else 1
+        if os.name == "posix" and int(cfg.shm_pool_blocks or 0) == 0:
+            depth = int(cfg.stream_depth) if cfg.collect_stream else 1
             cfg.shm_pool_blocks = (depth + 1) * int(cfg.games_per_iter) + int(cfg.collect_workers)
         pcol = ParallelCollector(cfg, int(cfg.collect_workers), should_stop=_stop_now)
         log(f"[pcollect] {cfg.collect_workers} collector worker processes")
-    pipeline = bool(getattr(cfg, "pipeline_collect", False))
+    pipeline = bool(cfg.pipeline_collect)
     if pipeline and pcol is None:
         log("[pcollect] --pipeline-collect ignored: needs --collect-workers > 0 "
             "(a serial trainer has nothing to overlap the update with)")
@@ -752,7 +736,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # freeze the long-lived model/league graph out of the traversals entirely.
     gc.set_threshold(200_000, 50, 50)
     gc.freeze()
-    stream = pipeline and bool(getattr(cfg, "collect_stream", False))
+    stream = pipeline and bool(cfg.collect_stream)
     if stream:
         log(f"[pcollect] STREAMED collection: one task per game, {cfg.stream_depth} "
             f"iteration-sized sets in flight, games consumed in completion order "
@@ -782,13 +766,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 return make_actor(cfg)
             if payload.get("league"):
                 league.load_state_dict(payload["league"], make_nets=_opponent_nets)
-            if scen_league is not None and payload.get("scen_league"):
-                scen_league.load_state_dict(payload["scen_league"])
-            elif cfg.scenarios_in_pool and payload.get("scen_league"):
-                # A checkpoint from the carve-out era: its per-scenario EMAs seed the
-                # matching scenario members of the MAIN league (matched by name), so
-                # switching modes doesn't reset curriculum difficulty.
-                league.load_state_dict(payload["scen_league"])
             games_done = int(payload.get("games_done", 0))
             if payload.get("window"):
                 _load_window_state(payload["window"])
@@ -803,37 +780,16 @@ def train(cfg: Config, models: Models | None = None, log=print,
             frozen = _snapshot(m)
             win_start_elapsed = total_elapsed()         # the window opens after warmup
 
-        def _env():
-            from fishrl.env.aec_env import FishAEC
-            return FishAEC(max_decisions=cfg.max_decisions, text_change_mode=cfg.text_change_mode)
-
-        def _scen_env(name):
-            from fishrl.train.scenarios import ScenarioEnv, get_scenario
-            return ScenarioEnv(get_scenario(name), max_decisions=cfg.max_decisions,
-                               text_change_mode=cfg.text_change_mode)
-
-        def _split_games() -> tuple:
-            """(n_self, n_pool, n_scen) for one iteration -- pure cfg, shared by the
-            serial branch and _pspecs so the two can never drift apart."""
-            n_scen = (int(round(cfg.games_per_iter * cfg.scenario_frac))
-                      if cfg.scenario_frac > 0 else 0)
-            n_scen = max(0, min(n_scen, cfg.games_per_iter))
-            if cfg.scenarios_in_pool:
-                n_scen = 0                              # scenarios come out of the pool budget
-            rest = cfg.games_per_iter - n_scen
-            n_pool = int(round(rest * cfg.pool_frac))
-            n_pool = max(0, min(n_pool, rest))
-            return rest - n_pool, n_pool, n_scen
-
         def _pspecs(done_it: int) -> tuple:
-            """Game specs + bookkeeping metas for PARALLEL collection of iteration
-            `done_it`. Makes EXACTLY the same sampling decisions (same RNG streams,
-            seeds and seat parity) as the serial branch in the loop below -- keep
-            the two in lockstep when editing either. A function of the iteration
-            counter so pipelined mode can build iteration N+1's specs before N's
-            bookkeeping lands (league EMAs are then one iteration stale for
-            sampling -- part of the disclosed staleness regime)."""
-            n_self, n_pool, n_scen = _split_games()
+            """Game specs + bookkeeping metas for iteration `done_it`: mirror
+            self-play, then PFSP pool games (anchors, past selves, scenarios). The
+            serial and parallel paths both play these and share the bookkeeping. A
+            function of the iteration counter so pipelined mode can build iteration
+            N+1's specs before N's bookkeeping lands (league EMAs are then one
+            iteration stale for sampling -- part of the disclosed staleness regime)."""
+            n_pool = max(0, min(int(round(cfg.games_per_iter * cfg.pool_frac)),
+                                cfg.games_per_iter))
+            n_self = cfg.games_per_iter - n_pool
             seed = cfg.seed + 1000 + done_it * cfg.games_per_iter
             specs, metas = [], []
             for gi in range(n_self):
@@ -858,17 +814,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     lseat = "p1" if pidx % 2 == 0 else "p2"
                     spec = {"kind": "opponent", "okind": member.kind,
                             "seed": oseed, "lseat": lseat}
-                    if member.kind == "self":           # frozen nets ride with the spec
-                        spec["opp_state"] = pcol.opp_state_for(member)
+                    if member.kind == "self" and pcol is not None:
+                        spec["opp_state"] = pcol.opp_state_for(member)   # frozen nets ride along
                     specs.append(spec)
                     metas.append(("pool", member, lseat))
-            if n_scen > 0 and scen_league is not None and scen_league.members():
-                scn_rng = np.random.default_rng(cfg.seed + 700_000 + done_it)
-                for sidx in range(n_scen):
-                    smember = scen_league.sample(scn_rng)
-                    sseed = cfg.seed + 300_000 + done_it * cfg.games_per_iter + sidx * 31
-                    specs.append({"kind": "scenario", "name": smember.name, "seed": sseed})
-                    metas.append(("carve_scen", smember, sseed))   # seed, not seat (see pool_scen)
             return specs, metas
 
         win_carry = total_elapsed() - win_start_elapsed   # restored window's elapsed so far
@@ -889,14 +838,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 log(f"[stop] STOP file consumed at it={done}")
             if stop["v"]:
                 break
-            # Split the iteration into mirror self-play + PFSP pool games. Pool games
+            # The iteration is mirror self-play + PFSP pool games (_pspecs). Pool games
             # draw an opponent from the league (sampled by difficulty) and record only
             # the learner's transitions. Critic values are filled ONCE on the merged
             # buffer (each sub-collect runs critic=None). pool_frac<=0 -> pure self-play.
-            # Carve scenario-seeded games out first; the rest splits self-play / PFSP pool
-            # exactly as before. scenario_frac <= 0 -> n_scen 0 -> unchanged behaviour.
-            n_self, n_pool, n_scen = _split_games()
-            seed = cfg.seed + 1000 + done * cfg.games_per_iter
             t_collect = time.perf_counter()
             if pcol is not None:
                 # ── Parallel path. Specs come from _pspecs (kept in lockstep with the
@@ -953,145 +898,49 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     stop["v"] = True
                     log(f"[stop] stop requested during collection at it={done}")
                     break
-                buf = RolloutBuffer()
-                buf.device = cfg.device if str(cfg.device).startswith("cuda") else None
-                for (tag, member, lseat), gbuf in zip(metas, bufs):
-                    won = gbuf.games[-1] if gbuf.games else None
-                    if tag == "mirror":
-                        opp_mix["self"] += 1
-                        gwin["mirror_dec"] += sum(1 for w in gbuf.games if w in ("p1", "p2"))
-                        gwin["mirror_p1"] += sum(1 for w in gbuf.games if w == "p1")
-                        # on-the-play winrate over the full mirror population
-                        # (both seats the same policy -> first-mover edge, clean)
-                        for w, gm in zip(gbuf.games, gbuf.meta):
-                            fp = gm.get("first")
-                            if w in ("p1", "p2") and fp:
-                                gwin["play_dec"] += 1
-                                gwin["play_w"] += w == fp
-                    elif tag in ("pool_scen", "carve_scen"):
-                        scen_mix[member.name] = scen_mix.get(member.name, 0) + 1
-                        gwin["scen_games"] += 1
-                        gwin["scen_T"] += len(gbuf)
-                        if won in ("p1", "p2"):
-                            (league if tag == "pool_scen" else scen_league).update(
-                                member, won == "p1")
-                            sw = scen_win.setdefault(member.name, [0, 0])
-                            sw[0] += won == "p1"
-                            sw[1] += 1
-                            # lseat holds the GAME SEED for scen metas -> per-mode wr
-                            mk = "scen_self" if selfplay_mode(lseat) else "scen_scr"
-                            gwin[mk + "_g"] += 1
-                            gwin[mk + "_w"] += won == "p1"
-                    else:                                   # pool game vs a league member
-                        opp_mix["pastself" if member.kind == "self" else member.kind] += 1
-                        if won in ("p1", "p2"):
-                            league.update(member, won == lseat)
-                            if member.kind == "self":       # window wr vs past selves
-                                gwin["past_g"] += 1         # (PFSP-weighted pressure gauge)
-                                gwin["past_w"] += won == lseat
-                        if member.kind in AWIN_KINDS:       # harvest: all games / strict wins
-                            _harvest_count(awin[member.kind], gbuf.games, lseat)
-                    buf.merge(gbuf)
             else:
-                buf = collect_games(_env(), actor_act_fn(m.actor), n_self, seed,
-                                    max_decisions=cfg.max_decisions)
-                opp_mix["self"] += n_self                       # mirror self-play games this iter
-                # Mirror seat balance: decided mirror games only (buf holds ONLY the
-                # self-play games at this point). Drift from 0.5 = seat exploitation.
-                gwin["mirror_dec"] += sum(1 for w in buf.games if w in ("p1", "p2"))
-                gwin["mirror_p1"] += sum(1 for w in buf.games if w == "p1")
-                for w, gm in zip(buf.games, buf.meta):          # on-the-play (mirror)
-                    fp = gm.get("first")
-                    if w in ("p1", "p2") and fp:
-                        gwin["play_dec"] += 1
-                        gwin["play_w"] += w == fp
-                pool_rng = np.random.default_rng(cfg.seed + 900_000 + done)
-                for pidx in range(n_pool):
-                    oseed = cfg.seed + 500_000 + done * cfg.games_per_iter + pidx * 17
-                    member = league.sample(pool_rng)
-                    if member is None:                          # empty league -> mirror fallback
-                        opp_mix["self"] += 1
-                        gbuf = collect_games(_env(), actor_act_fn(m.actor), 1, oseed,
-                                             max_decisions=cfg.max_decisions)
-                        gwin["mirror_dec"] += sum(1 for w in gbuf.games if w in ("p1", "p2"))
-                        gwin["mirror_p1"] += sum(1 for w in gbuf.games if w == "p1")
-                        for w, gm in zip(gbuf.games, gbuf.meta):
-                            fp = gm.get("first")
-                            if w in ("p1", "p2") and fp:
-                                gwin["play_dec"] += 1
-                                gwin["play_w"] += w == fp
-                        buf.merge(gbuf)
-                        continue
-                    if member.kind == "scenario":               # pool-mode curriculum game:
-                        lseat = "p1"                            # learner is p1, p2 the engine bot
-                        gbuf = collect_games(_scen_env(member.name), actor_act_fn(m.actor), 1,
-                                             oseed, max_decisions=cfg.max_decisions)
-                        # scenario accounting, NOT opp_mix: the [league] paren counts and
-                        # mix_total stay scenario-free (same telemetry as carve-out mode)
-                        scen_mix[member.name] = scen_mix.get(member.name, 0) + 1
-                        gwin["scen_games"] += 1
-                        gwin["scen_T"] += len(gbuf)
-                        if gbuf.games and gbuf.games[-1] in ("p1", "p2"):
-                            league.update(member, gbuf.games[-1] == "p1")
-                            sw = scen_win.setdefault(member.name, [0, 0])
-                            sw[0] += gbuf.games[-1] == "p1"
-                            sw[1] += 1
-                            mk = "scen_self" if selfplay_mode(oseed) else "scen_scr"
-                            gwin[mk + "_g"] += 1
-                            gwin[mk + "_w"] += gbuf.games[-1] == "p1"
-                        buf.merge(gbuf)
-                        continue
+                specs, metas = _pspecs(done)
+                bufs = [play_spec(sp, m.actor, mt[1], max_decisions=cfg.max_decisions,
+                                  text_change_mode=cfg.text_change_mode)
+                        for sp, mt in zip(specs, metas)]
+            buf = RolloutBuffer()
+            buf.device = cfg.device if str(cfg.device).startswith("cuda") else None
+            for (tag, member, lseat), gbuf in zip(metas, bufs):
+                won = gbuf.games[-1] if gbuf.games else None
+                if tag == "mirror":
+                    opp_mix["self"] += 1
+                    gwin["mirror_dec"] += sum(1 for w in gbuf.games if w in ("p1", "p2"))
+                    gwin["mirror_p1"] += sum(1 for w in gbuf.games if w == "p1")
+                    # on-the-play winrate over the full mirror population
+                    # (both seats the same policy -> first-mover edge, clean)
+                    for w, gm in zip(gbuf.games, gbuf.meta):
+                        fp = gm.get("first")
+                        if w in ("p1", "p2") and fp:
+                            gwin["play_dec"] += 1
+                            gwin["play_w"] += w == fp
+                elif tag == "pool_scen":
+                    scen_mix[member.name] = scen_mix.get(member.name, 0) + 1
+                    gwin["scen_games"] += 1
+                    gwin["scen_T"] += len(gbuf)
+                    if won in ("p1", "p2"):
+                        league.update(member, won == "p1")
+                        sw = scen_win.setdefault(member.name, [0, 0])
+                        sw[0] += won == "p1"
+                        sw[1] += 1
+                        # lseat holds the GAME SEED for scen metas -> per-mode wr
+                        mk = "scen_self" if selfplay_mode(lseat) else "scen_scr"
+                        gwin[mk + "_g"] += 1
+                        gwin[mk + "_w"] += won == "p1"
+                else:                                   # pool game vs a league member
                     opp_mix["pastself" if member.kind == "self" else member.kind] += 1
-                    if member.kind.startswith("heuristic"):     # engine-driven -> learner is p1
-                        lseat = "p1"                            # (kind doubles as the ai_profile)
-                        gbuf = collect_heuristic_games(m.actor, 1, oseed,
-                                                       max_decisions=cfg.max_decisions,
-                                                       profile=member.kind,
-                                                       text_change_mode=cfg.text_change_mode)
-                    else:                                       # scripted / past-self, seat-balanced
-                        lseat = "p1" if pidx % 2 == 0 else "p2"
-                        gbuf = collect_vs_opponent(m.actor, member, 1, oseed,
-                                                   max_decisions=cfg.max_decisions,
-                                                   learner_seat=lseat,
-                                                   text_change_mode=cfg.text_change_mode)
-                    # Update the member's learner win-rate from the recorded game result —
-                    # buf.games counts a game even when the learner never got a decision
-                    # (losing before your first priority is still a loss; skipping those
-                    # biased the EMA upward exactly against fast-killing opponents).
-                    if gbuf.games and gbuf.games[-1] in ("p1", "p2"):
-                        league.update(member, gbuf.games[-1] == lseat)
-                        if member.kind == "self":            # window wr vs past selves
-                            gwin["past_g"] += 1
-                            gwin["past_w"] += gbuf.games[-1] == lseat
-                    if member.kind in AWIN_KINDS:            # harvest: all games / strict wins
+                    if won in ("p1", "p2"):
+                        league.update(member, won == lseat)
+                        if member.kind == "self":       # window wr vs past selves
+                            gwin["past_g"] += 1         # (PFSP-weighted pressure gauge)
+                            gwin["past_w"] += won == lseat
+                    if member.kind in AWIN_KINDS:       # harvest: all games / strict wins
                         _harvest_count(awin[member.kind], gbuf.games, lseat)
-                    buf.merge(gbuf)
-                # Scenario-seeded games: short, targeted start-states (terminal ±1 reward).
-                # Reuses the self-play collector via a ScenarioEnv, so the
-                # transitions are identical in shape and merge into the same PPO buffer.
-                if n_scen > 0 and scen_league is not None and scen_league.members():
-                    scn_rng = np.random.default_rng(cfg.seed + 700_000 + done)
-                    for sidx in range(n_scen):
-                        member = scen_league.sample(scn_rng)    # PFSP over scenarios by difficulty
-                        sname = member.name
-                        sseed = cfg.seed + 300_000 + done * cfg.games_per_iter + sidx * 31
-                        sbuf = collect_games(_scen_env(sname), actor_act_fn(m.actor), 1, sseed,
-                                             max_decisions=cfg.max_decisions)
-                        gwin["scen_games"] += 1
-                        gwin["scen_T"] += len(sbuf)       # scenario episode lengths
-                        buf.merge(sbuf)
-                        scen_mix[sname] = scen_mix.get(sname, 0) + 1
-                        # the learner is p1 (p2 is the engine bot, or the policy when
-                        # the game rolled self-play); count the game even if the
-                        # learner never got a decision before it ended
-                        if sbuf.games and sbuf.games[-1] in ("p1", "p2"):
-                            scen_league.update(member, sbuf.games[-1] == "p1")
-                            sw = scen_win.setdefault(sname, [0, 0])
-                            sw[0] += sbuf.games[-1] == "p1"
-                            sw[1] += 1
-                            mk = "scen_self" if selfplay_mode(sseed) else "scen_scr"
-                            gwin[mk + "_g"] += 1
-                            gwin[mk + "_w"] += sbuf.games[-1] == "p1"
+                buf.merge(gbuf)
             fill_critic_values(buf, m.critic)
             # Window game telemetry from the merged buffer: how games ended (buf.meta),
             # forced-decision dilution (1-legal-action steps), collect wall-clock.
@@ -1111,11 +960,11 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 acts = buf.scalar("action")
                 gwin["cf_first"] += int((acts == _CF_FIRST).sum())
                 gwin["cf_total"] += int(((acts == _CF_FIRST) | (acts == _CF_SECOND)).sum())
-            gwin["forced_steps"] += int((buf.column("mask").sum(axis=1) == 1).sum()) if len(buf) else 0
             iter_collect_s = time.perf_counter() - t_collect
             gwin["collect_s"] += iter_collect_s
             t_book = time.perf_counter()
-            batch = buf.compute(cfg.gamma, cfg.lam, p1_adv_weight=cfg.p1_adv_weight)
+            batch = buf.compute(cfg.gamma, cfg.lam)
+            gwin["forced_steps"] += int((~batch["has_choice"]).sum())   # 1-legal-action steps
             gwin["book_s"] += time.perf_counter() - t_book   # serial GAE + stacking (neither GPU nor workers)
             n_buf = len(buf)
             blk_ids = buf.release()             # views into shared memory die here (fd per block)

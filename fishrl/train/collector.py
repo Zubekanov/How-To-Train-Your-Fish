@@ -15,6 +15,7 @@ import torch
 
 from fishrl.data.buffer import OBS_DTYPE, RolloutBuffer, Step
 from fishrl.models import device_of
+from fishrl.models.backbone import token_lengths
 from fishrl.obs.encoder import encode_critic
 
 
@@ -30,16 +31,18 @@ class _CriticCache:
     the sub-steps of a compound decision -- except the builder's arrangement mirror
     in the pending context. Encode once per engine decision while no builder is
     live; re-encode every sub-step while one is. Reused rows are shared read-only
-    (Steps are only ever stacked)."""
+    (Steps are only ever stacked). One cache per game: `ctl` and `scenario` are the
+    game's seat controllers and scenario (see encode_critic)."""
 
-    def __init__(self):
+    def __init__(self, ctl: dict | None = None, scenario: str | None = None):
+        self.ctl, self.scenario = ctl, scenario
         self.did = None
         self.row = None
 
     def get(self, g, did, builder_live: bool) -> np.ndarray:
         if builder_live or did != self.did or self.row is None:
             self.did = did
-            self.row = encode_critic(g).astype(OBS_DTYPE)
+            self.row = encode_critic(g, self.ctl, self.scenario).astype(OBS_DTYPE)
         return self.row
 
 
@@ -65,7 +68,9 @@ def actor_act_fn(actor):
         x = torch.as_tensor(obs["observation"], dtype=torch.float32).unsqueeze(0).to(dev)
         m = torch.as_tensor(mask, dtype=torch.float32).unsqueeze(0).to(dev)
         with torch.no_grad():
-            logp_all = actor.log_probs(x, m)[0]
+            # run only this row's occupied token slots (exact: the rest is padding)
+            w = max(1, int(token_lengths(x)[0]))
+            logp_all = actor.log_probs(x, m, w)[0]
             p = logp_all.exp()
             a = int(torch.multinomial(p, 1))
         return a, float(logp_all[a])
@@ -103,23 +108,27 @@ def _stamp_game(buf: RolloutBuffer, start: int, winner, truncated: bool = False,
 def fill_critic_values(buf: RolloutBuffer, critic, batch: int = 2048) -> None:
     """Batched post-collection value pass. The critic is fixed during collection
     (updated only in ppo_update), so one batched forward over the buffered critic
-    observations equals per-decision calls, off the collection hot path. Chunks
-    stay small because every row carries 96 tokens through the transformer: at
-    8192 rows one FFN activation alone is ~1.5 GiB."""
+    observations equals per-decision calls, off the collection hot path. Rows run
+    in token-length order, each chunk at its longest row's width (padding skipped);
+    chunks stay small because at 8192 full-width rows one FFN activation alone is
+    ~1.5 GiB."""
     if len(buf) == 0:
         return
     dev = device_of(critic)
     feat = buf.column("crit")
     sign = np.where(buf.scalar("seat"), 1.0, -1.0).astype(np.float32)
-    out = np.empty(len(buf), dtype=np.float32)
+    lens = token_lengths(torch.as_tensor(feat)).cpu().numpy()
+    order = np.argsort(lens, kind="stable")
+    p1 = np.empty(len(buf), dtype=np.float32)
     amp = (torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda"
            else contextlib.nullcontext())
     with torch.no_grad(), amp:
-        for i in range(0, len(feat), batch):
-            gt = torch.as_tensor(feat[i:i + batch]).to(dev)
-            p1 = critic.p1_winprob(gt).float().cpu().numpy()
-            out[i:i + batch] = sign[i:i + batch] * (2.0 * p1 - 1.0)
-    buf.set_values(out)
+        for i in range(0, len(order), batch):
+            idx = order[i:i + batch]
+            w = max(1, int(lens[idx[-1]]))
+            gt = torch.as_tensor(feat[idx]).to(dev)
+            p1[idx] = critic.p1_winprob(gt, w).float().cpu().numpy()
+    buf.set_values(sign * (2.0 * p1 - 1.0))
 
 
 def _step(seat, obs, action, logp, crit) -> Step:
@@ -195,7 +204,8 @@ def collect_vs_opponent(learner_actor, opponent, n_games, base_seed, critic=None
         lseat = learner_seat or ("p1" if gi % 2 == 0 else "p2")
         env = FishAEC(max_decisions=max_decisions, text_change_mode=text_change_mode)
         env.reset(seed=base_seed + gi)
-        cache = _CriticCache()
+        oseat = "p2" if lseat == "p1" else "p1"
+        cache = _CriticCache({lseat: "learner", oseat: "past" if kind == "self" else kind})
         start = len(buf)
         guard = 0
         while env.agents and guard < max_decisions * 6:
@@ -236,7 +246,8 @@ def collect_games(env, act_fn, n_games, base_seed, critic=None,
     buf = RolloutBuffer()
     for gi in range(n_games):
         env.reset(seed=base_seed + gi)
-        cache = _CriticCache()
+        scn = getattr(env, "scenario", None)            # a ScenarioEnv's scenario
+        cache = _CriticCache(scenario=scn.name if scn is not None else None)
         start = len(buf)
         for agent in env.agent_iter(max_iter=max_decisions * 6):
             if env.terminations[agent] or env.truncations[agent]:
@@ -255,3 +266,29 @@ def collect_games(env, act_fn, n_games, base_seed, critic=None,
     if critic is not None:
         fill_critic_values(buf, critic)  # batched, off the hot path
     return buf
+
+
+def play_spec(spec: dict, actor, member=None, max_decisions: int = 2000,
+              text_change_mode: str = "guided") -> RolloutBuffer:
+    """Play one game spec (built by the trainer's _pspecs) with `actor`: the one
+    dispatch both the serial loop and the collector workers use. `member` is the
+    league member for an "opponent" spec (a frozen past self carries its nets)."""
+    from fishrl.env.aec_env import FishAEC
+
+    kind = spec["kind"]
+    act = actor_act_fn(actor)
+    if kind == "self":
+        return collect_games(FishAEC(max_decisions=max_decisions,
+                                     text_change_mode=text_change_mode),
+                             act, 1, spec["seed"], max_decisions=max_decisions)
+    if kind == "scenario":
+        from fishrl.train.scenarios import ScenarioEnv, get_scenario
+        env = ScenarioEnv(get_scenario(spec["name"]), max_decisions=max_decisions,
+                          text_change_mode=text_change_mode)
+        return collect_games(env, act, 1, spec["seed"], max_decisions=max_decisions)
+    if kind == "heuristic":
+        return collect_heuristic_games(actor, 1, spec["seed"], max_decisions=max_decisions,
+                                       profile=spec["profile"],
+                                       text_change_mode=text_change_mode)
+    return collect_vs_opponent(actor, member, 1, spec["seed"], max_decisions=max_decisions,
+                               learner_seat=spec["lseat"], text_change_mode=text_change_mode)

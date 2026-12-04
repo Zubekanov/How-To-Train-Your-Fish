@@ -23,16 +23,6 @@ class Config:
     lam: float = 0.95
     max_decisions: int = 2000
     games_per_iter: int = 8
-    # Per-seat policy-gradient weight. The game is seat-SYMMETRIC (random & attacker
-    # mirror both sit at ~0.50), but long self-play drifts into a seat-asymmetric
-    # equilibrium -- at it~484k the shared policy won 0.625 as p2 but only 0.375 as p1.
-    # That matters because the objective (beat the engine heuristic) is only ever measured
-    # from p1: the engine resolves the heuristic on p2, so both training-vs-heuristic and
-    # the vs-heuristic eval put the learner in p1. `p1_adv_weight` > 1 scales p1-seat
-    # advantages up before normalization, steering the shared net's capacity toward the
-    # seat that the metric actually reads (and counteracting the p2 drift). 1.0 = the
-    # historic symmetric behaviour. See fishrl.eval.seat_report / selfplay_seat_diagnostics.
-    p1_adv_weight: float = 1.0
     # Parallel local collection: fan each iteration's games across this many
     # persistent collector worker processes (fishrl.train.pcollect), shipping the
     # CURRENT weights every iteration -- wall-clock only, training semantics
@@ -120,26 +110,18 @@ class Config:
     pfsp_eps: float = 0.05
     pfsp_wr_ema: float = 0.1
 
-    # ── Scenario-based curriculum (opt-in; 0.0 -> no scenarios, behaviour unchanged) ──
-    # Fraction of each iteration's games seeded from a short, targeted SCENARIO start-
-    # state instead of a full game. Scenarios shape only the initial-state distribution
-    # + termination; reward stays terminal ±1. The remaining (1 - scenario_frac) games
-    # split into self-play / PFSP pool exactly as before. Judge progress on the full-game
-    # vs-heuristic eval ONLY — scenario win-rates are debug, never a success metric.
-    scenario_frac: float = 0.0
-    # Fold the scenarios INTO the main PFSP opponent league instead of the fixed
-    # scenario_frac carve-out: each registered scenario (positive weight) becomes a
-    # league member competing with the anchors/past-selves for the pool_frac budget,
-    # so its play rate floats with the learner's difficulty on it rather than being
-    # pinned to a fixed combined share. Takes precedence over scenario_frac (which
-    # is forced to 0 when this is set). Telemetry is unchanged: scenario games are
-    # still reported on the [scenario] line / opp_scenario, never in the league's
-    # paren counts.
+    # ── Scenario-based curriculum (opt-in) ──
+    # Short, targeted SCENARIO start-states shape only the initial-state distribution
+    # + termination; reward stays terminal ±1. Each registered scenario (positive
+    # weight) becomes a member of the main PFSP league, competing with the anchors
+    # and past selves for the pool_frac budget, so its play rate floats with the
+    # learner's difficulty on it. Judge progress on the full-game vs-heuristic eval
+    # ONLY -- scenario win-rates are debug, never a success metric. Telemetry:
+    # scenario games are reported on the [scenario] line / opp_scenario, never in
+    # the league's paren counts.
     scenarios_in_pool: bool = False
     # relative sampling weights over registered scenarios (see fishrl.train.scenarios).
-    # NOTE: every registered scenario must appear here — the legacy carve-out's
-    # sample_scenario_name treats a MISSING name as weight 0 (excluded), while the
-    # pool path defaults it to 1.0; listing them all keeps the two modes agreeing.
+    # Every registered scenario is listed (a missing name defaults to 1.0).
     scenario_weights: dict = field(
         default_factory=lambda: {"known_threat": 1.0, "known_threat_random": 1.0,
                                  "board_presence": 1.0, "deckout": 1.0,
@@ -185,9 +167,6 @@ class Config:
     # (2026-08-21) peaked on the first pass, and the in-batch vs held-out Brier gap
     # (0.03-0.05 vs 0.21-0.23) is per-batch memorisation.
     critic_epochs: int = 1
-    # Critic target blend: soft label (1-b)*y_p1 + b*(ret_p1+1)/2, where ret_p1 is the
-    # seat-frame lambda-return in the p1 frame. 0 = pure terminal-outcome BCE.
-    critic_td_mix: float = 0.0
     # Temporal-consistency penalty on the critic: lam * mean (p(s) - p(s'))^2 over
     # pairs where s' is the same seat's next decision in the same game and turn, with
     # no opponent decision between, AND s was a mana-payment step (the information-
@@ -195,6 +174,10 @@ class Config:
     # orderings, combat) are deliberately excluded: their advantage IS V(s') - V(s).
     critic_consistency: float = 0.0
     minibatch: int = 1024
+    # Token-length bucket widths for the PPO update (T_CARD is the implicit last).
+    # Minibatches are drawn within a bucket and run at its width; rows average
+    # ~36 of 95 token slots, so most of the transformer's work was padding.
+    token_buckets: tuple = (48, 72)
     # Separate actor / critic optimizers (Adam), each with its own gradient clip, on a
     # shared schedule: linear warmup over lr_warmup_iters, then cosine decay to
     # lr_min_frac of the peak by lr_decay_iters (held there after; 0 = no decay).

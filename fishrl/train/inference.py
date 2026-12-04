@@ -180,7 +180,10 @@ class ServedActor(torch.nn.Module):
         self._dev = torch.nn.Parameter(torch.zeros(1), requires_grad=False)  # device_of -> cpu
         self.OBS_DIM, self.A_N, *_ = _dims()
 
-    def log_probs(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def log_probs(self, x: torch.Tensor, mask: torch.Tensor,
+                  width: int | None = None) -> torch.Tensor:
+        """`width` is accepted for interface parity and unused: the server batches
+        rows of every length into fixed-shape CUDA graphs at full width."""
         payload = np.concatenate([
             np.asarray(x, dtype=np.float32).reshape(-1),
             np.asarray(mask, dtype=np.float32).reshape(-1)])

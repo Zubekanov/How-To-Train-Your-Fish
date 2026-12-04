@@ -135,3 +135,22 @@ def test_deckout_aux_zero_weight_is_a_noop_for_the_aux_head():
     ppo_update(batch, m.actor, m.critic, opt_a, opt_c, cfg, ent_coef=0.01, it=1)
     for k, v in m.critic.aux_head.state_dict().items():
         assert torch.equal(v, aux_before[k])         # weight 0 -> the head never moved
+
+
+def test_trimmed_width_matches_the_full_forward():
+    """Tokens are front-packed, so running only the first `width` slots (>= every
+    row's token extent) gives the full-width outputs: the PPO update's length
+    buckets and the trimmed inference rely on it."""
+    from fishrl.models.backbone import bucket_width, token_lengths
+    torch.manual_seed(0)
+    actor, critic = MaskedActor(**TINY).eval(), Critic(**TINY, hidden=(32,)).eval()
+    x, m, c = _real_obs(seed=3, n=24)
+    wa = int(token_lengths(x).max())
+    wc = int(token_lengths(c).max())
+    assert wa < 95 and wc < 95                       # there is padding to skip
+    with torch.no_grad():
+        full_a, full_c = actor.log_probs(x, m), critic(c)
+        for w in (wa, bucket_width(wa, (48, 72))):
+            assert torch.allclose(actor.log_probs(x, m, w), full_a, atol=1e-5)
+        assert torch.allclose(critic(c, wc), full_c, atol=1e-5)
+    assert bucket_width(10, (48, 72)) == 48 and bucket_width(73, (48, 72)) == 95

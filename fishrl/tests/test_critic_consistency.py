@@ -1,8 +1,6 @@
-"""critic_td_mix: bootstrapped soft labels for the critic + the deterministic-transition
-jump telemetry (ret_p1 / det_next batch keys)."""
+"""The critic's mana-payment consistency pairs: the det_next batch key, the jump
+telemetry that reads it, and the consistency penalty in the PPO update."""
 from __future__ import annotations
-
-import copy
 
 import numpy as np
 import torch
@@ -10,7 +8,6 @@ import torch
 from fishrl.data.buffer import OBS_DTYPE, RolloutBuffer, Step
 from fishrl.eval.metrics import critic_metrics
 from fishrl.obs.encoder import CRITIC_DIM, CRITIC_TURN, OBS_DIM, OBS_IN_PAY
-from fishrl.train.advantages import gae
 from fishrl.train.ppo import make_optimizers, ppo_update
 from fishrl.train.train_loop import build_models
 from fishrl.tests.test_critic_epochs import _batch, _cfg
@@ -23,7 +20,7 @@ def _step(seat, value, winner, gid=0, pay=True):
                 value=value, crit=np.zeros(3, dtype=OBS_DTYPE), winner=winner, game_id=gid)
 
 
-def test_buffer_ret_p1_and_det_next():
+def test_buffer_det_next():
     buf = RolloutBuffer()
     # game 0: p1, p1, p2, p1  (p2 wins) ; game 1: p2, p2 (p1 wins)
     seq = [("p1", 0.2, "p2", 0), ("p1", 0.1, "p2", 0), ("p2", -0.1, "p2", 0), ("p1", 0.0, "p2", 0),
@@ -35,39 +32,6 @@ def test_buffer_ret_p1_and_det_next():
     assert b["det_next"].tolist() == [1, -1, -1, -1, 5, -1]
     buf.steps[0].x_act[OBS_IN_PAY] = 0.0                     # not paying a cost: no pair
     assert buf.compute(0.99, 0.9)["det_next"].tolist() == [-1, -1, -1, -1, 5, -1]
-    # ret_p1 = seat sign * lambda-return, independent of the p1 weight / normalisation
-    _, r0 = gae(np.array([0.2, 0.1, 0.0], np.float32), np.array([0, 0, -1.0], np.float32), 0.99, 0.9)
-    _, r2 = gae(np.array([-0.1], np.float32), np.array([1.0], np.float32), 0.99, 0.9)     # p2 frame: p2 won
-    _, r1 = gae(np.array([0.3, 0.2], np.float32), np.array([0, -1.0], np.float32), 0.99, 0.9)  # p2 frame: p1 won
-    exp = [r0[0], r0[1], -r2[0], r0[2], -r1[0], -r1[1]]
-    assert np.allclose(b["ret_p1"].numpy(), exp, atol=1e-6)
-    b2 = buf.compute(0.99, 0.9, p1_adv_weight=2.0)
-    assert torch.equal(b2["ret_p1"], b["ret_p1"])
-
-
-def test_td_mix_changes_critic_target_only_when_set():
-    torch.manual_seed(0)
-    m0 = build_models(_cfg(critic_td_mix=0.0))
-    batch = _batch(m0)
-    batch["ret_p1"] = torch.linspace(-1, 1, batch["y_p1"].numel())
-    results = []
-    for mix in (0.0, 0.5):
-        cfg = _cfg(critic_td_mix=mix, critic_epochs=1)
-        torch.manual_seed(0)
-        m = build_models(cfg)
-        ppo_update(batch, m.actor, m.critic, *make_optimizers(m.actor, m.critic, cfg), cfg, 0.01)
-        results.append(copy.deepcopy(m.critic.state_dict()))
-    # same init + same batch, so the critics differ iff the soft label moved the loss
-    diff = max(float((results[0][k] - results[1][k]).abs().max()) for k in results[0])
-    assert diff > 0.0
-    # mix == 0 never reads ret_p1: identical whether or not it is in the batch
-    cfg = _cfg(critic_td_mix=0.0, critic_epochs=1)
-    torch.manual_seed(0)
-    m = build_models(cfg)
-    b_no = {k: v for k, v in batch.items() if k != "ret_p1"}
-    ppo_update(b_no, m.actor, m.critic, *make_optimizers(m.actor, m.critic, cfg), cfg, 0.01)
-    for k in results[0]:
-        assert torch.equal(results[0][k], m.critic.state_dict()[k])
 
 
 def test_jump_metric_pairs():
@@ -91,30 +55,37 @@ def test_jump_metric_pairs():
 
 
 def test_consistency_penalty_pulls_pairs_together():
-    """Same init, same batch, same steps: with the penalty on, the paired values end
-    closer together than without it."""
+    """With every outcome label masked out, the penalty is the critic's only loss:
+    off, the update changes nothing; on, the paired values move together. The pairs
+    ride in the same forward as the minibatch."""
     def run(weight):
-        cfg = _cfg(critic_consistency=weight, critic_epochs=1, lr_critic=1e-2)
+        cfg = _cfg(critic_consistency=weight, critic_epochs=1, lr_critic=1e-2, lr_actor=0.0)
         torch.manual_seed(0)
         m = build_models(cfg)
         batch = _batch(m)
         n = batch["y_p1"].numel()
-        batch["crit"][:, CRITIC_TURN] = 0.25                    # all same turn
-        batch["y_p1"][1], batch["y_p1"][3] = 1.0 - batch["y_p1"][0], 1.0 - batch["y_p1"][2]
+        batch["valid"] = torch.zeros(n)                           # no outcome loss
+        batch["crit"][:, CRITIC_TURN] = 0.25                      # all same turn
         det = torch.full((n,), -1, dtype=torch.long); det[0] = 1; det[2] = 3
         batch["det_next"] = det
         opts = make_optimizers(m.actor, m.critic, cfg)
+
+        def gap():
+            with torch.no_grad():
+                p = m.critic.p1_winprob(batch["crit"])
+            return float((p[0] - p[1]).abs() + (p[2] - p[3]).abs())
+        g0 = gap()
         for _ in range(5):
             st = ppo_update(batch, m.actor, m.critic, *opts, cfg, 0.01)
-        with torch.no_grad():
-            p = m.critic.p1_winprob(batch["crit"])
-        return float((p[0] - p[1]).abs() + (p[2] - p[3]).abs()), st, m, batch, opts, cfg
+        return g0, gap(), st, m, batch, opts, cfg
 
-    gap_off, st_off, *_ = run(0.0)
-    gap_on, st_on, m, batch, opts, cfg = run(5.0)
+    g0_off, g_off, st_off, *_ = run(0.0)
+    g0_on, g_on, st_on, m, batch, opts, cfg = run(5.0)
     assert st_off["critic_consist_loss"] == 0.0 and st_on["critic_consist_loss"] > 0.0
-    assert gap_on < gap_off
+    assert st_on["consist_pairs"] == 2
+    assert g_off == g0_off                                       # nothing to fit
+    assert g_on < 0.5 * g0_on
     # cross-turn pair is excluded from the penalty (no pairs -> loss exactly 0)
     batch["crit"][1, CRITIC_TURN] = 0.5; batch["crit"][3, CRITIC_TURN] = 0.5
     st = ppo_update(batch, m.actor, m.critic, *opts, cfg, 0.01)
-    assert st["critic_consist_loss"] == 0.0
+    assert st["critic_consist_loss"] == 0.0 and st["consist_pairs"] == 0

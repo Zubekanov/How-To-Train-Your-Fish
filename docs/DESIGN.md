@@ -1108,7 +1108,8 @@ What a token carries that v3 rows did not:
 
 The index map holds, for each slot action family (hand slot i, battlefield slot i,
 PICK_SINGLE k, PICK_A k, PICK_B k), the token that action refers to (-1 = none), plus
-a name-vocabulary index per PICK_SINGLE k for `name_card`. The candidate lists come
+a name-vocabulary index per PICK_SINGLE k < 20 for `name_card` (the picks are distinct
+names, so they fit in the first 20 slots). The candidate lists come
 from one shared contract (`spaces/candidates.py`) used by the mask, the action
 application, the compound builder and the encoder, so the four cannot drift.
 
@@ -1119,7 +1120,22 @@ it is are public; Fact or Fiction piles are face up and shown).
 
 The critic view is p1-oriented, sees both hands and every pending decision's
 context, has no library tokens, and carries exact per-name library counts in its
-globals. The actor's globals carry the bookkeeper belief and unseen-pool counts.
+globals. It also carries who controls each seat (learner, past self, random,
+attacker, or which heuristic version, the last read off the engine state) and the
+training scenario, if any: the same board is a likely win against heuristic v1.0
+and a coin flip in the mirror, and a scenario's terminator changes what winning
+means. The actor's globals carry the bookkeeper belief and unseen-pool counts, and
+the compound-builder progress (critic rows no longer carry that always-zero column).
+
+**Interchangeable choices are offered once** (`spaces/masking.py`,
+`_dedupe_equivalent`): at priority and while paying, only the lowest slot of each
+class of identical cards is legal per action (same name, effective text and
+text-change history, tapped/summoning-sick/phased state; a hand card also keys on
+who knows its identity, since casting the copy the opponent has seen reveals less).
+Two untapped Islands are one payment choice, not two: before this, payment steps
+offered 4.3 legal options on average but 2.3 distinct ones, the entropy bonus
+rewarded spreading probability over identical lands, and their advantages were
+noise.
 
 Storage is fp16 (index-map integers are exact). The layout is a pure function of
 `obs/encoder.py` (no process-wide switches); `LAYOUT_ID`, a hash of every field and
@@ -1142,8 +1158,10 @@ width, is saved in each checkpoint and loaders refuse a mismatch.
 
 **Pointer head** (`models/policy.py`): hand-slot actions (play, alternative cost,
 cycle) read the hand card's token; land-tap and ability actions the permanent's
-token; PICK_SINGLE / PICK_A / PICK_B the candidate's token; `name_card` the name
-embedding row. Each family's head is an MLP over `k(token) + q(context)` shared
+token; PICK_SINGLE / PICK_A / PICK_B the candidate's token (one shared head pass
+over all three, each family reading its own output column); `name_card` the name
+embedding after it cross-attends over the card tokens (plus a null key from the
+context), so naming the top card can find the known top library token. Each family's head is an MLP over `k(token) + q(context)` shared
 across slots, so a slot index carries no meaning of its own. All other actions are a
 linear head on the context. Logits are cast to fp32 before masking with -1e9, so
 masked entries underflow to exactly zero probability and entropy stays clean.
@@ -1161,9 +1179,17 @@ masked entries underflow to exactly zero probability and entropy stays clean.
   forced step has logp 0 and no gradient; including it diluted minibatches,
   entropy and clip fraction by about a quarter. The critic trains on every step.
   Advantages are normalised over choice steps.
+- **Length buckets**: tokens are front-packed and rows average about 36 of 95 token
+  slots, so the update groups rows by token extent (`token_buckets`, default
+  widths 48 and 72, then 95), draws minibatches within a group, runs each at its
+  group's width, and shuffles the minibatch order across groups. A group under half
+  a minibatch joins the next wider one. Trimming is exact (the tail is padding) and
+  `torch.compile` sees one shape per width. The value pass and local CPU inference
+  trim the same way; the CUDA-graph inference server stays at full width.
 - **Consistency pairs** (`--critic-consistency`) are adjacent same-seat steps within
-  a turn where the first is a mana-payment step (the in-pay global), sampled in
-  fixed-size chunks per minibatch so no host sync is needed.
+  a turn where the first is a mana-payment step (the in-pay global). Each pair rides
+  in the length group wide enough for both rows and in the same forward pass as its
+  minibatch.
 - **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
   accumulated on the device with one host sync per update, and the
   gradient-noise-scale probe only every `--gns-every` iterations.
@@ -1211,8 +1237,15 @@ first 10 discarded, 29 timed. v4 rows use the default d=128, 4 heads, ctx 512.
 | 2: v4, 1 layer | 1422 | 2.53 | 1.96 | 0.28 | 1.04 / 1.49 |
 | 3: v4, 2 layers | 1082 | 3.33 | 2.88 | 0.20 | 1.69 / 1.69 |
 | 3: v4, 2 layers, `--compile` | 1348 | 2.67 | 2.09 | 0.25 | 1.65 / 1.57 |
+| 4: v4 pre-run, 2 layers | 1558 | 2.31 | 1.75 | 0.31 | 0.92 / 1.41 |
+| 4: v4 pre-run, 2 layers, `--compile` | 1631 | 2.21 | 1.49 | 0.21 | - |
 
-v4 rows use the inference server. Reading it:
+v4 rows use the inference server. Rung 4 is after the pre-run changes (2026-12-04):
+length-bucketed minibatches, the consistency pairs folded into the critic
+minibatch's forward, one `cand_head` pass, the 20-slot name map with its
+cross-attention, and interchangeable choices offered once (forced-decision share
+0.27 -> 0.32, so slightly fewer actor rows per game). The compiled rung's worker
+gap includes the one-off compile pause, so it is not comparable. Reading it:
 
 - Collection is not the bottleneck at any v4 depth: worker play time per task stays
   at 1.1-1.7 s while worker gap (idle, waiting for the next iteration) grows with
@@ -1224,8 +1257,10 @@ v4 rows use the inference server. Reading it:
   update per iteration in eager mode.
 - `--compile` (inductor, dynamic batch dimension) takes ~40 s to compile once, then
   cuts the update ~30%. It needs Triton (bundled with Linux PyTorch wheels).
-- Remaining levers on the update: fewer `ppo_epochs`, a larger `minibatch`, or a
-  smaller `d_model`/`ctx_dim`.
+- Length buckets cut the update by 29% compiled and 39% eager; compile now adds
+  only 5% on top, since much of what it fused was padding work. The update is
+  1.5 s of a 2.2 s iteration, so the remaining levers are fewer `ppo_epochs`, a
+  larger `minibatch`, or a smaller `ctx_dim`.
 
 Profiling the update on a captured batch found three costs that shape the code:
 
@@ -1237,13 +1272,13 @@ Profiling the update on a captured batch found three costs that shape the code:
   at stride 1; an einsum to `bhij` leaves the head dim innermost, which silently
   drops attention to the math kernel (4-5x slower), and summing four broadcast
   `(B, H, L, L)` fp32 terms instead costs as much again in elementwise traffic.
-- Inductor's matmul shape padding guards on batch-size thresholds (129, 513); with
-  ragged tail minibatches every crossing recompiled (~20 s), so `shape_padding` is
-  off when compiling.
+- Inductor's matmul shape padding guards on batch-size thresholds (129, 513);
+  minibatch sizes vary every iteration and each crossing recompiled (~20 s), so
+  `shape_padding` is off when compiling.
 
-The value pass after collection runs in 2048-row chunks under bf16: at 8192 rows
-one FFN activation of the transformer critic is ~1.5 GiB and ran the 12 GB card out
-of memory.
+The value pass after collection runs in 2048-row chunks under bf16, in token-length
+order at each chunk's width: at 8192 full-width rows one FFN activation of the
+transformer critic is ~1.5 GiB and ran the 12 GB card out of memory.
 
 Rung 0 needed a bench-only patch on `main`: fresh v3 nets hit a game state where
 the actor emits NaN probabilities (deterministic per seed, with or without the

@@ -75,17 +75,7 @@ def main():
                          "horizon so PFSP hard-mode can punish cycling. Resume-tunable.")
     ap.add_argument("--scenario-pool", action="store_true", default=Config.scenarios_in_pool,
                     help="fold the scenarios into the main PFSP league (their play rate "
-                         "floats with difficulty within --pool-frac) instead of the fixed "
-                         "--scenario-frac carve-out; overrides --scenario-frac")
-    ap.add_argument("--scenario-frac", type=float, default=Config.scenario_frac,
-                    help="fraction of each iteration's games seeded from a curriculum "
-                         "scenario start-state (0 = off). Mixed INTO self-play; reward stays "
-                         "terminal. Judge progress on vs-heuristic WR, NOT scenario win-rate.")
-    ap.add_argument("--p1-adv-weight", type=float, default=Config.p1_adv_weight,
-                    help="policy-gradient weight on p1-seat advantages (>1 steers the shared "
-                         "net toward p1, the seat the vs-heuristic metric always measures; "
-                         "1.0 = symmetric). The game is seat-symmetric but self-play drifts "
-                         "p2-favouring -- see fishrl.eval.seat_report")
+                         "floats with difficulty within --pool-frac)")
     ap.add_argument("--ent-end", type=float, default=Config.ent_end,
                     help="entropy-coefficient FLOOR held after the anneal horizon (the "
                          "sustained exploration level for an unbounded run)")
@@ -140,9 +130,6 @@ def main():
     ap.add_argument("--critic-consistency", type=float, default=Config.critic_consistency,
                     help="critic temporal-consistency penalty weight on mana-payment "
                          "pairs (same seat, same turn, adjacent). Resume-tunable.")
-    ap.add_argument("--critic-td-mix", type=float, default=Config.critic_td_mix,
-                    help="critic target blend b: (1-b)*terminal outcome + b*lambda-return "
-                         "(p1 frame). 0 = legacy outcome-only BCE. Resume-tunable.")
     ap.add_argument("--ent-start", type=float, default=Config.ent_start,
                     help="entropy coefficient at the START of the anneal (default 0.02). "
                          "Lower it for a warm-started policy that must not be re-inflated.")
@@ -265,13 +252,11 @@ def main():
                   lr_min_frac=args.lr_min_frac, grad_clip_actor=args.grad_clip_actor,
                   grad_clip_critic=args.grad_clip_critic, amp=args.amp,
                   compile=args.compile, gns_every=args.gns_every,
-                  ppo_epochs=args.ppo_epochs, scenario_frac=args.scenario_frac,
+                  ppo_epochs=args.ppo_epochs,
                   scenarios_in_pool=args.scenario_pool, scenario_weights=scen_w,
                   scenario_boost=args.scenario_boost,
                   scenario_selfplay_frac=args.scenario_selfplay,
-                  p1_adv_weight=args.p1_adv_weight,
                   critic_epochs=args.critic_epochs,
-                  critic_td_mix=args.critic_td_mix,
                   critic_consistency=args.critic_consistency,
                   ent_start=args.ent_start,
                   ent_end=args.ent_end, ent_anneal_iters=args.ent_anneal_iters,
@@ -301,10 +286,10 @@ def main():
           f"d={cfg.d_model} layers={cfg.tf_layers} heads={cfg.tf_heads} ctx={cfg.ctx_dim} "
           f"critic={cfg.critic_hidden} amp={cfg.amp} compile={cfg.compile} | "
           f"epochs actor/critic={cfg.ppo_epochs}/{cfg.critic_epochs} "
-          f"deckout_aux={cfg.critic_deckout_aux} td_mix={cfg.critic_td_mix} "
+          f"deckout_aux={cfg.critic_deckout_aux} "
           f"consist={cfg.critic_consistency} text_change={cfg.text_change_mode} | "
           f"pool: {cfg.pool_frac:.2f} (pfsp={cfg.pfsp_mode}, league={cfg.league_size}"
-          f"x{cfg.league_every}) | p1_adv={cfg.p1_adv_weight:.2f} ent_end={cfg.ent_end:.3f} "
+          f"x{cfg.league_every}) | ent_end={cfg.ent_end:.3f} "
           f"lr={cfg.lr_actor:g}/{cfg.lr_critic:g} warmup={cfg.lr_warmup_iters} "
           f"decay={cfg.lr_decay_iters} clip={cfg.grad_clip_actor:g}/{cfg.grad_clip_critic:g} | "
           f"resume: {resume} | ckpt: {latest}", flush=True)

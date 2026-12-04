@@ -149,34 +149,19 @@ def _collect_one(spec: dict):
 
 
 def _collect_one_with(spec: dict, actor):
-    from fishrl.env.aec_env import FishAEC
-    from fishrl.train.collector import (actor_act_fn, collect_games,
-                                        collect_heuristic_games, collect_vs_opponent)
+    from fishrl.train.collector import play_spec
 
     lite = _G["lite"]
-    kind = spec["kind"]
-    md, tcm = lite["max_decisions"], lite["text_change_mode"]
-    if kind == "self":
-        return collect_games(FishAEC(max_decisions=md, text_change_mode=tcm),
-                             actor_act_fn(actor), 1, spec["seed"], max_decisions=md)
-    if kind == "scenario":
-        from fishrl.train.scenarios import ScenarioEnv, get_scenario
-        senv = ScenarioEnv(get_scenario(spec["name"]), max_decisions=md,
-                           text_change_mode=tcm)
-        return collect_games(senv, actor_act_fn(actor), 1, spec["seed"], max_decisions=md)
-    if kind == "heuristic":
-        return collect_heuristic_games(actor, 1, spec["seed"], max_decisions=md,
-                                       profile=spec["profile"], text_change_mode=tcm)
-    # kind == "opponent": random / attacker / frozen past-self
-    okind = spec["okind"]
-    models = None
-    if okind == "self":
-        from fishrl.train.inference import load_np_state
-        load_np_state(_G["opp_actor"], spec["opp_state"])   # frozen net rides with the spec
-        models = SimpleNamespace(actor=_G["opp_actor"])
-    member = SimpleNamespace(kind=okind, models=models)
-    return collect_vs_opponent(actor, member, 1, spec["seed"], max_decisions=md,
-                               learner_seat=spec["lseat"], text_change_mode=tcm)
+    member = None
+    if spec["kind"] == "opponent":            # random / attacker / frozen past-self
+        models = None
+        if spec["okind"] == "self":
+            from fishrl.train.inference import load_np_state
+            load_np_state(_G["opp_actor"], spec["opp_state"])   # frozen net rides with the spec
+            models = SimpleNamespace(actor=_G["opp_actor"])
+        member = SimpleNamespace(kind=spec["okind"], models=models)
+    return play_spec(spec, actor, member, max_decisions=lite["max_decisions"],
+                     text_change_mode=lite["text_change_mode"])
 
 
 _WRING = {"shm": None, "ver": -1}
@@ -470,19 +455,19 @@ class ParallelCollector:
         self._should_stop = should_stop           # () -> bool: honored during recovery backoff
         self._last_blob: bytes = b""
         scen_names: list = []
-        if cfg.scenario_frac > 0 or cfg.scenarios_in_pool:
+        if cfg.scenarios_in_pool:
             from fishrl.train.scenarios import scenario_names
             scen_names = [n for n in scenario_names()
                           if cfg.scenario_weights.get(n, 1.0) > 0]
         lite = {"d_model": cfg.d_model, "tf_layers": cfg.tf_layers, "tf_heads": cfg.tf_heads,
                 "ctx_dim": cfg.ctx_dim, "amp": cfg.amp, "max_decisions": cfg.max_decisions,
                 "text_change_mode": cfg.text_change_mode,
-                "scenario_selfplay_frac": float(getattr(cfg, "scenario_selfplay_frac", 0.0)),
+                "scenario_selfplay_frac": float(cfg.scenario_selfplay_frac),
                 "scenario_names": scen_names,
                 "owner_pid": os.getpid(),
-                "affinity": parse_affinity(getattr(cfg, "collect_affinity", ""))}
+                "affinity": parse_affinity(cfg.collect_affinity)}
         self._server = None
-        if getattr(cfg, "infer_server", False):
+        if cfg.infer_server:
             from fishrl.train.inference import InferenceServer
             self._server = InferenceServer(lite | {"device": cfg.device}, workers)
             lite = lite | {"serve_shm": self._server.shm.name,
@@ -506,13 +491,13 @@ class ParallelCollector:
         # free-list queue, returned by recycle() once the batch tensors exist.
         self._pool: list = []
         self._pool_free = None
-        n_blocks = int(getattr(cfg, "shm_pool_blocks", 0) or 0)
+        n_blocks = int(cfg.shm_pool_blocks or 0)
         if _SHM_TRANSPORT and n_blocks > 0:
             import multiprocessing
             from multiprocessing import shared_memory
             ctx = multiprocessing.get_context("spawn")
             self._pool_free = ctx.Queue()
-            block_bytes = int(getattr(cfg, "shm_block_mb", 32)) << 20
+            block_bytes = int(cfg.shm_block_mb) << 20
             for i in range(n_blocks):
                 self._pool.append(shared_memory.SharedMemory(
                     name=f"fishrl_{os.getpid()}_pool_{i}", create=True, size=block_bytes))

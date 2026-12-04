@@ -31,7 +31,6 @@ BASICS = ("Plains", "Island", "Swamp", "Mountain", "Forest")
 _LAYOUT = [
     # priority / pay actions
     ("PASS", 1),
-    ("END_TURN", 1),
     ("PLAY_HAND", HAND),          # play hand slot i (primary mode for modal spells)
     ("PLAY_HAND_ALT", HAND),      # play hand slot i (secondary mode — Vision Charm land)
     ("CYCLE_HAND", HAND),         # cycle hand slot i (Lonely Sandbar)

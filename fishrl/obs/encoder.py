@@ -395,11 +395,16 @@ def _write_globals(g_vec, layout: dict, g, viewer: str) -> None:
             g_vec[p + 1] = sum(need.values()) / 6.0
             g_vec[p + 2] = ctx.get("generic", 0) / 6.0
             g_vec[p + 3] = 1.0
-        g_vec[layout["picks_left"][0]] = max(_picks_left(pend), 0) / 4.0
+        g_vec[layout["picks_left"][0]] = min(max(_picks_left(pend), 0), 8) / 8.0
     k = layout["clock"][0]
     g_vec[k], g_vec[k + 1], g_vec[k + 2] = deckout_clock(g, viewer)
     obj = g.objects
     g_vec[layout["ak_gy"][0]] = sum(1 for iid in g.graveyard if obj[iid].name == _AK) / 4.0
+
+
+# Zones no seat controls. A card there keeps the controller it last had, which means
+# nothing, so its tokens carry no `mine` bit: two copies of a card are the same token.
+_UNCONTROLLED = frozenset(("library", "graveyard", "exile", "cand"))
 
 
 class _Packer:
@@ -421,6 +426,8 @@ class _Packer:
             return base
         _fill_zone(self.rows, base, objs, k, self.viewer)
         self.rows[base:base + k, F_ZONE + ZONE_INDEX[name]] = 1.0
+        if name in _UNCONTROLLED:
+            self.rows[base:base + k, F["mine"]] = 0.0
         where = self.where
         for i in range(k):
             iid = iids[i]
@@ -454,6 +461,8 @@ class _Packer:
         r = self.n
         _encode_obj_into(obj, self.viewer, self.rows[r])
         self.rows[r, F_ZONE + ZONE_INDEX[zone]] = 1.0
+        if zone in _UNCONTROLLED:
+            self.rows[r, F["mine"]] = 0.0
         self.n += 1
         return r
 

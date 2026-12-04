@@ -112,7 +112,7 @@ library cards. This is what makes the privileged critic (below) sound rather tha
 
 ### 1.2 Masked action space
 
-A single flat `Discrete(285)` head (`fishrl/spaces/action_space.py`), with a legality mask
+A single flat `Discrete(284)` head (`fishrl/spaces/action_space.py`), with a legality mask
 supplied per decision. Illegal logits are set to `-1e9` before log-softmax
 (`models/policy.py:25-29`), so illegal actions receive zero probability and contribute no gradient.
 
@@ -121,7 +121,7 @@ list — and resolved to a per-game UUID only at apply time (`action_space.py:9-
 key invariant: **observation row *k* and action slot *k* always refer to the same card.**
 
 Capacities: `HAND=12`, `BF=34`, `PICK_K=64`, `CMP_K=20`, `ABIL_SLOTS=2`. Blocks: `PASS`,
-`END_TURN`, `PLAY_HAND`, `PLAY_HAND_ALT`, `CYCLE_HAND`, `TAP_LAND`, `ACTIVATE`, `ALLOC_MANA`,
+`PLAY_HAND`, `PLAY_HAND_ALT`, `CYCLE_HAND`, `TAP_LAND`, `ACTIVATE`, `ALLOC_MANA`,
 `CANCEL_PAY`, `PLAY_ORDER`, `MULLIGAN`, `FOF_CHOOSE`, `TEXT_CHANGE`, `PICK_SINGLE`, `PICK_NONE`,
 `TARGET_CANCEL`, `PICK_A`, `PICK_B`, `COMMIT`, `SHUFFLE`.
 
@@ -1193,8 +1193,6 @@ took eight times the probability of a single Day's Undoing at equal logits.
   cap counts the learner's decisions against half the two-seat cap.
 - **Casting keeps priority**: the caster passes as its own action, so it can respond
   to its own spell.
-- **END_TURN** is legal only where it differs from PASS: the seat is active, the stack
-  is empty and a later step of the turn is one of its stops.
 - **Mana abilities** are offered while paying a cost, not at priority.
 - **Text change** (`text_change_mode="guided"`): one action per distinguishable
   outcome. The live types are Island plus any type written on a permanent or a spell

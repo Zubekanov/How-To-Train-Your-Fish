@@ -24,8 +24,6 @@ def apply_atomic(g, viewer: str, action: int) -> bool:
     if t == "priority":
         if name == "PASS":
             return E.pass_priority(g, viewer)
-        if name == "END_TURN":
-            return E.end_turn(g, viewer)
         # hold=True: the caster keeps priority after casting and passes it as an action
         # of its own, so a second spell can go on the stack above the first
         if name == "PLAY_HAND":

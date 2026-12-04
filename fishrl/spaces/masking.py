@@ -17,12 +17,8 @@ oscillation is a counted decision with zero game progress):
     paying, so cancelling would hand the card back for free). ``choose_targets``
     is always mandatory-count, so the agent simply picks.
 
-Two priority actions are offered only where they are a choice of their own:
-
-  * ``END_TURN`` (pass until something stops you) only while a later step of the
-    turn is one of the seat's own stops; otherwise it is ``PASS`` under another id.
-  * mana abilities only inside a payment. Mana floated at priority empties with the
-    step, and the pay mask offers every source a cost can use.
+Mana abilities are offered only inside a payment: mana floated at priority empties
+with the step, and the pay mask offers every source a cost can use.
 
 Priority/pay legality is read from :func:`state.current_view` (which already
 refines play/cycle/ability timing for the viewer); decision legality is read from
@@ -316,17 +312,6 @@ def _affordable(g, viewer: str, colored: dict, generic: int, *, exclude_iid=None
     return E._can_afford(_potential_pool(g, viewer, exclude_iid), colored, generic)
 
 
-def _end_turn_differs(g, viewer: str) -> bool:
-    """END_TURN passes until something stops the seat. It is a different action from
-    PASS only when the seat's own turn still holds one of its stops."""
-    if g.active_player != viewer or g.stack:
-        return False
-    steps = E._STEPS
-    later = steps[steps.index(g.current_step) + 1:]
-    mine = g.players[viewer].stops.get("mine", ())
-    return any(s in mine for s in later)
-
-
 def _priority_mask(g, viewer: str, m) -> None:
     """Object-native priority mask: re-derives the view's can_play / can_cycle /
     modes / ability-availability annotations straight from engine objects and the
@@ -334,8 +319,6 @@ def _priority_mask(g, viewer: str, m) -> None:
     skipping the full UI-view build (which was ~8% of collection wall). MUST stay
     identical to `_priority_mask_ref` -- guarded by test_priority_mask_equivalence."""
     m[A.aid("PASS")] = 1
-    if _end_turn_differs(g, viewer):
-        m[A.aid("END_TURN")] = 1
     obj = g.objects
     pend = g.pending
     your_priority = pend is not None and pend.type == "priority" and pend.player == viewer
@@ -381,8 +364,6 @@ def _priority_mask_ref(g, viewer: str, m) -> None:
     contract `_priority_mask` must stay identical to. Kept as the equivalence oracle
     (test_priority_mask_equivalence), like the *_ref encoders."""
     m[A.aid("PASS")] = 1
-    if _end_turn_differs(g, viewer):
-        m[A.aid("END_TURN")] = 1
     view = current_view(g, viewer)
     hand_view = view["players"][viewer]["hand"]
     hand_ids = g.players[viewer].hand

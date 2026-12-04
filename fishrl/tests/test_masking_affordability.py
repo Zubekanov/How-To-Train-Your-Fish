@@ -122,26 +122,6 @@ def test_identical_targets_share_one_slot():
     assert offered == [i1, i3, o1, f1, f2, f3]
 
 
-def test_end_turn_is_offered_only_where_it_differs_from_pass():
-    from fishrl.env.aec_env import FishAEC
-    env = FishAEC()
-    env.reset(seed=0)
-    rng = np.random.default_rng(0)
-    seen = set()
-    for _ in range(600):
-        s = env.agent_selection
-        if env.terminations[s] or env.truncations[s]:
-            break
-        g, m = env.g, env.observe(s)["action_mask"]
-        if g.pending.type == "priority" and env._builder is None:
-            offered = bool(m[A.aid("END_TURN")])
-            mine = g.active_player == s and not g.stack
-            assert offered == (mine and g.current_step != "main2"), g.current_step
-            seen.add((g.current_step, offered))
-        env.step(int(rng.choice(np.flatnonzero(m))))
-    assert ("main1", True) in seen and ("main2", False) in seen
-
-
 def test_mana_abilities_are_offered_only_inside_a_payment():
     g = _game()
     _put(g, "Svyelunite Temple", "Land")

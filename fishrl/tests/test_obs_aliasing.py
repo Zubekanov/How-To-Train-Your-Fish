@@ -627,4 +627,20 @@ def test_picks_left_counts_down(g):
     two = E.encode_observation(g, "p1")
     g.pending.context["placed_a"] = [hand[0]]
     one = E.encode_observation(g, "p1")
-    assert _glob(two, "picks_left")[0] == 0.5 and _glob(one, "picks_left")[0] == 0.25
+    assert _glob(two, "picks_left")[0] == 0.25 and _glob(one, "picks_left")[0] == 0.125
+
+
+def test_last_controller_of_a_shared_zone_card_is_not_encoded(g):
+    """A card in the library or graveyard keeps the controller it last had on the
+    engine object. That is no fact about the game: the two encode identically."""
+    top = g.library[0]
+    top.known_by = {"p1": True}
+    in_gy = _take(g, "Brainstorm")
+    g.graveyard.append(in_gy)
+
+    def encode(controller):
+        g.objects[top.instance_id].controller = controller
+        g.objects[in_gy].controller = controller
+        return E.encode_observation(g, "p1")
+
+    assert np.array_equal(encode("p1"), encode("p2"))

@@ -50,8 +50,7 @@ def attacker_action(g, seat: str, mask: np.ndarray, rng: np.random.Generator) ->
         for i in range(min(len(hand), A.HAND)):
             if A.aid("PLAY_HAND", i) in legal and g.objects[hand[i]].name == DANDAN:
                 return A.aid("PLAY_HAND", i)
-        # 3) otherwise PASS — advances through to combat (never END_TURN, which would
-        #    skip the attack step)
+        # 3) otherwise PASS — advances through to combat
         return A.aid("PASS") if A.aid("PASS") in legal else int(legal_arr[0])
 
     if t == "pay":

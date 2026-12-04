@@ -194,9 +194,12 @@ def plan_topup(targets: dict, harvest: dict | None) -> dict:
 def find_harvest(stats: dict, max_age_s: float, now: float) -> tuple:
     """Sum the harvest counts of EVERY report window not yet consumed by an earlier eval.
 
-    Returns ``(summed_wr_train, high_water_it)``, or ``(None, None)`` when there is
-    nothing to harvest (no row with ``wr_train`` -- a pre-harvest trainer -- or every
-    fresh row is too old).
+    Returns ``(summed_wr_train, high_water_it, skipped)``. ``summed_wr_train`` is None
+    when there is nothing to harvest (no row with ``wr_train`` -- a pre-harvest trainer
+    -- or every unconsumed row is too old); ``skipped`` sums the too-old rows (None if
+    none), and ``high_water_it`` covers them too, so the eval row records them as
+    ``harvest_skipped`` instead of the games silently vanishing from the accounting
+    (fishrl.eval.coverage reconciles produced = consumed + skipped + pending).
 
     Consumption is a HIGH-WATER MARK: an eval records the highest report ``it`` it
     consumed as ``harvest_from``, and a later eval takes every report ABOVE that. Evals
@@ -209,22 +212,25 @@ def find_harvest(stats: dict, max_age_s: float, now: float) -> tuple:
     after an eval outage: their window no longer reflects the checkpoint being
     evaluated). Every miss degrades to a FULL panel, never a thinner one."""
     rows = [r for r in stats.get("reports", []) if r.get("wr_train")]
-    if not rows:
-        return None, None
     seen = [e.get("harvest_from") for e in stats.get("evals", [])]
     hwm = max([int(c) for c in seen if c is not None], default=-1)
-    fresh = [r for r in rows
-             if int(r.get("it", -1)) > hwm
-             and now - (r.get("wall_time") or 0.0) <= max_age_s]
-    if not fresh:
-        return None, None
-    total: dict = {}
-    for r in fresh:
-        for k, wn in r["wr_train"].items():
-            e = total.setdefault(k, [0, 0])
-            e[0] += int(wn[0])
-            e[1] += int(wn[1])
-    return total, max(int(r["it"]) for r in fresh)
+    unconsumed = [r for r in rows if int(r.get("it", -1)) > hwm]
+    if not unconsumed:
+        return None, None, None
+    fresh = [r for r in unconsumed if now - (r.get("wall_time") or 0.0) <= max_age_s]
+    stale = [r for r in unconsumed if now - (r.get("wall_time") or 0.0) > max_age_s]
+
+    def _sum(rs):
+        if not rs:
+            return None
+        total: dict = {}
+        for r in rs:
+            for k, wn in r["wr_train"].items():
+                e = total.setdefault(k, [0, 0])
+                e[0] += int(wn[0])
+                e[1] += int(wn[1])
+        return total
+    return _sum(fresh), max(int(r["it"]) for r in unconsumed), _sum(stale)
 
 
 def best_score(r: dict) -> tuple:
@@ -419,9 +425,14 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
     from fishrl.train import stats as stats_io
 
     stats = stats_io.load(args.ckpt_dir)
-    harvest, harvest_from = None, None
+    harvest, harvest_from, skipped = None, None, None
     if allow_harvest and not args.no_harvest:
-        harvest, harvest_from = find_harvest(stats, args.harvest_max_age_seconds, time.time())
+        harvest, harvest_from, skipped = find_harvest(stats, args.harvest_max_age_seconds,
+                                                      time.time())
+    if skipped is not None:
+        n_skip = sum(n for _w, n in skipped.values())
+        print(f"[eval] {n_skip} harvested games in report rows older than "
+              f"{args.harvest_max_age_seconds:.0f}s recorded as harvest_skipped", flush=True)
     if harvest is not None:
         counts = " ".join(f"{k}={harvest.get(k, [0, 0])[0]}/{harvest.get(k, [0, 0])[1]}"
                           for k in HARVEST_ANCHORS)
@@ -441,6 +452,7 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
         "heuristic": r["heuristic"], "heuristic11": r["heuristic11"],
         "heuristic12": r["heuristic12"], "heuristic13": r["heuristic13"],
         "anchor_n": r["anchor_n"], "harvest_from": r["harvest_from"],
+        **({"harvest_skipped": skipped} if skipped is not None else {}),
         "frozen_w": r.get("frozen_w"), "frozen_n": r.get("frozen_n"),
         "new_best": bool(r.get("new_best")), "source": "eval",
     }

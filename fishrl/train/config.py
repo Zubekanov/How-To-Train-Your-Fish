@@ -18,8 +18,10 @@ def resolve_device(gpu: bool) -> str:
 
 @dataclass
 class Config:
-    # rollout / credit
-    gamma: float = 0.997
+    # rollout / credit. gamma 1: the reward is terminal win/loss and the critic
+    # predicts undiscounted P(win), so any gamma < 1 adds -(1 - gamma) * V per step to
+    # the TD error (losing seats gain from extra steps); max_decisions bounds stalling.
+    gamma: float = 1.0
     lam: float = 0.95
     max_decisions: int = 2000
     games_per_iter: int = 8
@@ -86,7 +88,8 @@ class Config:
     pool_frac: float = 0.25
     # League = scripted anchors (also the eval anchors) + a ring of frozen past-self
     # snapshots (true fictitious self-play). league_size is the past-self ring length
-    # (0 -> anchors only). A snapshot is appended every league_every-th status report:
+    # (0 -> anchors only). A snapshot is appended at every report until the ring is
+    # full, then every league_every-th status report:
     # at 1 (legacy) the ring spans league_size reports (~2h at a 15-min cadence), so
     # every "past self" is a near-clone; spacing the snapshots widens the population's
     # time horizon, letting PFSP hard-mode punish cycling (an old self that beats the
@@ -184,6 +187,10 @@ class Config:
     # lr_min_frac of the peak by lr_decay_iters (held there after; 0 = no decay).
     lr_actor: float = 3e-4
     lr_critic: float = 3e-4
+    # AdamW decoupled weight decay on weight matrices (not biases, norms or the
+    # relational bias): keeps weights from growing without bound over a long run,
+    # which costs plasticity. Per step the shrink is lr * weight_decay.
+    weight_decay: float = 0.01
     lr_warmup_iters: int = 200
     lr_decay_iters: int = 0
     lr_min_frac: float = 0.1

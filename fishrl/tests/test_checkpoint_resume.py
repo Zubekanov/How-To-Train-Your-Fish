@@ -121,22 +121,18 @@ def test_resume_reasserts_lr_onto_loaded_optimizers(tmp_path):
 
 @slow
 def test_league_every_spaces_past_self_snapshots(tmp_path):
-    """league_every=N takes a past-self snapshot only every Nth status report.
-    With report_every_seconds=0 every iteration reports, so over the same number
-    of iterations the spaced run must bank at most half the selves of the
-    every-report run (exact counts depend on the final flush emit)."""
-    def selves_after(league_every, subdir):
-        latest = ckpt.latest_path(str(tmp_path / subdir))
-        cfg = _cfg(iters=4, seed=5, report_every_seconds=0.0,
-                   report_winrate_games=0, league_size=8,
-                   league_every=league_every)
-        train(cfg, build_models(cfg), checkpoint_path=latest)
-        return len(ckpt.load_checkpoint(latest)["league"]["selves"])
-
-    dense = selves_after(1, "dense")
-    sparse = selves_after(3, "sparse")
-    assert dense >= 4                      # one per report (+ maybe the final emit)
-    assert 1 <= sparse <= (dense + 2) // 3  # only every 3rd report snapshots
+    """The past-self ring fills at every status report, then takes a snapshot only
+    every league_every-th report. With report_every_seconds=0 every iteration
+    reports: a 2-slot ring with league_every=3 over 6 iterations keeps the two
+    newest snapshots, which are 3 reports apart once the ring is full (the fill-up
+    pair would be 1 apart)."""
+    latest = ckpt.latest_path(str(tmp_path))
+    cfg = _cfg(iters=6, seed=5, report_every_seconds=0.0,
+               report_winrate_games=0, league_size=2, league_every=3)
+    train(cfg, build_models(cfg), checkpoint_path=latest)
+    its = sorted(int(s["name"].split("@")[1])
+                 for s in ckpt.load_checkpoint(latest)["league"]["selves"])
+    assert len(its) == 2 and its[1] - its[0] == 3
 
 
 @slow

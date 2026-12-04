@@ -159,7 +159,7 @@ checkpoint (the `--encoder*` flags are ignored, and a mismatch is rejected).
 On the training PC (Linux, i7-14700KF, RTX 3060) a session is one command:
 
 ```bash
-deploy/fishrl-pc.sh                  # resume checkpoints-v4/latest.pt, or fresh-start from train.args
+deploy/fishrl-pc.sh                  # resume checkpoints-v4/latest.pt, or fresh-start from train-v4.args
 deploy/fishrl-pc.sh --max-hours 12   # extra trainer flags pass through
 ```
 

@@ -672,9 +672,12 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # Past-self snapshot every league_every-th report: spacing widens the ring's
         # time horizon (8 x every-8th at a 15-min cadence spans ~16h instead of ~2h),
         # so PFSP hard-mode has genuinely older selves to hold the line against.
-        # The counter is per-process; a restart just re-phases the spacing.
+        # The counter is per-process; a restart just re-phases the spacing. Until the
+        # ring is full every report adds one, so a fresh run has past selves to play
+        # within its first hours instead of after league_every reports.
         report_n += 1
-        if report_n % max(1, int(cfg.league_every)) == 0:
+        if (len(league.selves) < cfg.league_size
+                or report_n % max(1, int(cfg.league_every)) == 0):
             league.add_snapshot(m, done)  # add this report's policy as a past-self member
         frozen_it = done
         _checkpoint(milestone=True)      # report-time save carries a numbered milestone

@@ -9,11 +9,16 @@ rather than from a pooled board summary:
                                            it attends over the card tokens, so it can
                                            find e.g. the known top library card)
   * PICK_A k / B k   -> token(a k) / token(b k)
+  * FOF_CHOOSE p     -> g_ctx term + the sum over pile p's tokens
   * everything else  -> a linear head on the context vector g_ctx
 
-Every per-slot head reads [token, g_ctx] through a small MLP shared across slots, so
-a card's slot index carries no meaning of its own. The pieces are assembled into
-the standard (B, A.N) logit tensor in action-space order and masked.
+One token head reads [token, g_ctx] through a small MLP and scores every token for
+all nine pointer columns at once (hand x3, battlefield x3, single / A / B); each slot
+then gathers its column from its target token. The head is pointwise over tokens,
+so this equals scoring the gathered slots, at W tokens instead of 150 slots, and a
+card's slot index carries no meaning of its own. The pieces are assembled into the
+standard (B, A.N) logit tensor in action-space order and masked. Output layers
+start near zero (orthogonal, gain 0.01): every legal action starts equally likely.
 """
 from __future__ import annotations
 
@@ -40,13 +45,19 @@ def masked_log_softmax(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor
     return Fn.log_softmax(torch.where(mask > 0, logits, torch.full_like(logits, _NEG)), dim=-1)
 
 
+def _small_init(lin: nn.Linear) -> nn.Linear:
+    nn.init.orthogonal_(lin.weight, gain=0.01)
+    nn.init.zeros_(lin.bias)
+    return lin
+
+
 class _SlotHead(nn.Module):
     def __init__(self, d: int, ctx_dim: int, n_out: int, hidden: int = 256):
         super().__init__()
         self.q = nn.Linear(ctx_dim, hidden)
         self.k = nn.Linear(d, hidden)
         self.out = nn.Sequential(nn.GELU(), nn.Linear(hidden, hidden), nn.GELU(),
-                                 nn.Linear(hidden, n_out))
+                                 _small_init(nn.Linear(hidden, n_out)))
 
     def forward(self, tok: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
         return self.out(self.k(tok) + self.q(ctx).unsqueeze(1))          # (B, K, n_out)
@@ -80,19 +91,30 @@ class _NameAttend(nn.Module):
 
 
 def _gather(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-    """Tokens at idx (B, K) from h (B, T, d); idx < 0 -> zero vector."""
+    """Rows at idx (B, K) from h (B, T, C); idx < 0 -> zero vector."""
     g = torch.gather(h, 1, idx.clamp(min=0).unsqueeze(-1).expand(-1, -1, h.shape[-1]))
     return g * (idx >= 0).unsqueeze(-1).to(g.dtype)
+
+
+# token-head columns: hand (PLAY_HAND, PLAY_HAND_ALT, CYCLE_HAND), battlefield
+# (TAP_LAND, ACTIVATE x ABIL_SLOTS), then PICK_SINGLE, PICK_A, PICK_B
+_HAND_C = slice(0, 3)
+_BF_C = slice(3, 4 + A.ABIL_SLOTS)
+_SINGLE_C, _A_C, _B_C = 4 + A.ABIL_SLOTS, 5 + A.ABIL_SLOTS, 6 + A.ABIL_SLOTS
+_PILE_C = 7 + A.ABIL_SLOTS          # a card's worth in a Fact or Fiction pile
+_TOKEN_COLS = 8 + A.ABIL_SLOTS
+# fof_choose: pile 1 / pile 2 tokens (adjacent fields: a slice, not an index list,
+# which would copy an index tensor to the GPU inside a CUDA-graph capture)
+_PLACED = slice(E.F["placed_a"], E.F["placed_a"] + 2)
+assert E.F["placed_b"] == E.F["placed_a"] + 1
 
 
 class MaskedActor(nn.Module):
     def __init__(self, d: int = 128, layers: int = 3, heads: int = 4, ctx_dim: int = 256):
         super().__init__()
         self.backbone = Backbone(E.ACTOR_G, d=d, layers=layers, heads=heads, ctx_dim=ctx_dim)
-        self.global_head = nn.Linear(ctx_dim, N_GLOBAL)
-        self.hand_head = _SlotHead(d, ctx_dim, 3)
-        self.bf_head = _SlotHead(d, ctx_dim, 1 + A.ABIL_SLOTS)
-        self.cand_head = _SlotHead(d, ctx_dim, 3)          # (single, A, B)
+        self.global_head = _small_init(nn.Linear(ctx_dim, N_GLOBAL))
+        self.token_head = _SlotHead(d, ctx_dim, _TOKEN_COLS)
         self.name_attend = _NameAttend(d, ctx_dim, heads)
         self.name_head = _SlotHead(d, ctx_dim, 1)
 
@@ -107,15 +129,12 @@ class MaskedActor(nn.Module):
             o, n = E.INDEX_FIELDS[field]
             return idx[:, o:o + n]
 
-        hand = self.hand_head(_gather(h, sl("hand")), ctx)                  # (B, 12, 3)
-        bf = self.bf_head(_gather(h, sl("bf")), ctx)                        # (B, 34, 3)
-        # one cand_head pass over the single, A and B slots; each keeps its own column
-        ks, ka = A.PICK_K, A.CMP_K
-        cand = self.cand_head(torch.cat([_gather(h, sl("single")), _gather(h, sl("a")),
-                                         _gather(h, sl("b"))], 1), ctx)  # (B, 104, 3)
-        single = cand[:, :ks, 0]                                            # (B, 64)
-        pa = cand[:, ks:ks + ka, 1]                                         # (B, 20)
-        pb = cand[:, ks + ka:, 2]
+        tl = self.token_head(h, ctx)                                        # (B, W, 9)
+        hand = _gather(tl[..., _HAND_C], sl("hand"))                        # (B, 12, 3)
+        bf = _gather(tl[..., _BF_C], sl("bf"))                              # (B, 34, 3)
+        single = _gather(tl[..., _SINGLE_C:_SINGLE_C + 1], sl("single"))[..., 0]  # (B, 64)
+        pa = _gather(tl[..., _A_C:_A_C + 1], sl("a"))[..., 0]               # (B, 20)
+        pb = _gather(tl[..., _B_C:_B_C + 1], sl("b"))[..., 0]
         # name_card picks occupy the first N_NAMES single slots
         name_idx = sl("name")                                               # (B, 20)
         nv = self.name_attend(self.backbone.card.name_vectors(name_idx), h, occ, ctx)
@@ -124,7 +143,9 @@ class MaskedActor(nn.Module):
         single = torch.cat([torch.where(name_idx >= 0, names, single[:, :nn_]),
                             single[:, nn_:]], 1)
         glob = self.global_head(ctx)
-        B = x.shape[0]
+        B, W = h.shape[0], h.shape[1]
+        rows = x[:, :E.TOKENS_DIM].float().view(B, E.T_CARD, E.CARD_F)[:, :W]
+        piles = torch.einsum("bw,bwp->bp", tl[..., _PILE_C], rows[..., _PLACED])
         pointer = {
             "PLAY_HAND": hand[..., 0], "PLAY_HAND_ALT": hand[..., 1], "CYCLE_HAND": hand[..., 2],
             "TAP_LAND": bf[..., 0], "ACTIVATE": bf[..., 1:].reshape(B, A.BF * A.ABIL_SLOTS),
@@ -135,7 +156,8 @@ class MaskedActor(nn.Module):
             if name in pointer:
                 parts.append(pointer[name])
             else:
-                parts.append(glob[:, g:g + size])
+                parts.append(glob[:, g:g + size] + piles if name == "FOF_CHOOSE"
+                             else glob[:, g:g + size])
                 g += size
         return torch.cat(parts, dim=-1)
 

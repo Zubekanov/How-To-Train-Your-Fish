@@ -233,3 +233,12 @@ def test_device_column_assembly_matches_host():
     for k in host:
         assert torch.equal(host[k], dev[k].cpu()), k
     assert torch.is_tensor(c.column("x_act")) and c.column("x_act").shape == (12, OBS_DIM)
+
+
+def test_release_returns_each_pooled_block_once():
+    """Games of one worker chunk share a shared-memory block; recycling its id twice
+    would hand it to two workers at once (corrupting both chunks' rows)."""
+    from fishrl.data.buffer import RolloutBuffer
+    buf = RolloutBuffer()
+    buf.set_cols([{"n": 1, "_blk": 3}, {"n": 2, "_blk": 3}, {"n": 1, "_blk": 5}, {"n": 1}])
+    assert buf.release() == [3, 5]

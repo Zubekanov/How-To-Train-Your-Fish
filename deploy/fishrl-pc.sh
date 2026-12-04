@@ -7,7 +7,7 @@
 #       default browser (http://<lan-ip>:8765/)
 #    2. runs win-rate panels on the E-cores alongside the session, every 15 min
 #    3. trains in THIS terminal: resumes $CKPT/latest.pt, or fresh-starts (with
-#       the architecture in deploy/train.args) when the dir is empty
+#       the architecture in deploy/train-v4.args) when the dir is empty
 #
 #  End with Ctrl-C or the dashboard's "End training session": either way the
 #  trainer checkpoints gracefully at the next iteration boundary. The button
@@ -59,13 +59,14 @@ if command -v xdg-open >/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]
     (sleep 3; xdg-open "http://$LANIP:8765/" >/dev/null 2>&1) &
 fi
 
-# Training-regime flags come from deploy/train.args (one line), shared with
-# every launcher so the regime cannot drift between hosts. Machine flags:
+# Training-regime flags come from deploy/train-v4.args (one line): the v4 fresh-run
+# regime (deploy/train.args is v3's end-of-run regime, kept with that record).
+# Machine flags:
 # 16 collect workers on both hyperthreads of every P-core (LPs 0-15), uniform
 # so the per-iteration straggler barrier never waits on an E-core; the eval
 # panel keeps the E-cores; trainer/infer-server threads float. --compile needs
 # Triton, which Linux PyTorch wheels bundle (1348 vs 1082 it/h, DESIGN 6.6).
-read -r -a REGIME <"$REPO/deploy/train.args"
+read -r -a REGIME <"$REPO/deploy/train-v4.args"
 trap ':' INT                       # the script outlives Ctrl-C; the trainer gets the default
 set +e
 "$PY" -m fishrl.train --resume --iters 0 --ckpt-dir "$CKPT" "${REGIME[@]}" \

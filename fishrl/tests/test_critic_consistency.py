@@ -59,7 +59,8 @@ def test_consistency_penalty_pulls_pairs_together():
     off, the update changes nothing; on, the paired values move together. The pairs
     ride in the same forward as the minibatch."""
     def run(weight):
-        cfg = _cfg(critic_consistency=weight, critic_epochs=1, lr_critic=1e-2, lr_actor=0.0)
+        cfg = _cfg(critic_consistency=weight, critic_epochs=1, lr_critic=1e-2, lr_actor=0.0,
+                   weight_decay=0.0)                     # decay moves weights too
         torch.manual_seed(0)
         m = build_models(cfg)
         batch = _batch(m)

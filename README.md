@@ -192,7 +192,7 @@ This section covers design decisions only. Bugs, telemetry traps and operational
 
 ## 6. Running it
 
-Installation, the PettingZoo quickstart, training and resume commands, the out-of-band evaluation panel and the systemd / Windows deployment are in [`docs/RUNNING.md`](docs/RUNNING.md). The final regime is [`deploy/train.args`](deploy/train.args); a v4 session on the Linux training PC is `deploy/fishrl-pc.sh` (lineage `checkpoints-v4/`). Design rationale and the telemetry contract are in [`docs/DESIGN.md`](docs/DESIGN.md), the end-of-run record in [`docs/FINAL-REPORT.md`](docs/FINAL-REPORT.md), and the dated decision trail in [`journal/`](journal/).
+Installation, the PettingZoo quickstart, training and resume commands, the out-of-band evaluation panel and the systemd / Windows deployment are in [`docs/RUNNING.md`](docs/RUNNING.md). The final v3 regime is [`deploy/train.args`](deploy/train.args); a v4 session on the Linux training PC is `deploy/fishrl-pc.sh` (lineage `checkpoints-v4/`, regime [`deploy/train-v4.args`](deploy/train-v4.args)). Design rationale and the telemetry contract are in [`docs/DESIGN.md`](docs/DESIGN.md), the end-of-run record in [`docs/FINAL-REPORT.md`](docs/FINAL-REPORT.md), and the dated decision trail in [`journal/`](journal/).
 
 ## Numbers that were not recovered
 

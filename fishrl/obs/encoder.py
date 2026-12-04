@@ -29,7 +29,8 @@ the name embedding, not a token). Integers this small are exact in fp16 storage.
 Relational facts are explicit token fields rather than left to inference: attacker
 link ids on attackers and the matching ids on their blockers, a depth-from-top id
 on each stack token and the matching "targeted by stack object d" bit on its
-target, true library depth on known library cards, and the in-progress state of
+target, true library depth on library tokens (the actor's known cards; the
+critic's true top LIB_SLOTS), and the in-progress state of
 the acting seat's compound decision (placed/pile flags, placement order, focus).
 """
 from __future__ import annotations
@@ -116,7 +117,7 @@ CRITIC_DIM = TOKENS_DIM + CRITIC_G
 # (the layout is a pure function of this module: no process-wide switches).
 def _layout_id() -> str:
     import hashlib
-    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD, "counts/10",
+    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD, "counts/10", "critic-lib-top",
                  V.CARD_NAMES, V.STEPS, V.PENDING_TYPES, ZONES, MODE_VOCAB,
                  V.CONTROLLERS, V.SCENARIO_NAMES))
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
@@ -433,14 +434,20 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
             if r is not None and other in (obj[iid].known_by or ()):
                 rows[r, F["opp_knows"]] = 1.0
 
-    lib_known: list = []
+    # library tokens: the actor sees the cards it knows, nearest the top first; the
+    # critic sees the true top LIB_SLOTS, so a committed scry / reorder / put-back
+    # changes its value (per-name counts alone look the same for every order)
+    n_lib = len(g.library)
     if actor:
-        n_lib = len(g.library)
+        lib_known: list = []
         for d, s in enumerate(g.library):
             if s.known_by.get(viewer):
                 lib_known.append((d, s.instance_id))
                 if len(lib_known) == LIB_SLOTS:
                     break
+    else:
+        lib_known = [(d, s.instance_id) for d, s in enumerate(g.library[:LIB_SLOTS])]
+    if lib_known:
         lib_base = pk.zone("library", [iid for _d, iid in lib_known],
                            [obj[iid] for _d, iid in lib_known])
         for j, (d, _iid) in enumerate(lib_known[:pk.n - lib_base]):

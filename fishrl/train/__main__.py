@@ -138,6 +138,8 @@ def main():
                          "schedule re-asserts it every iteration.")
     ap.add_argument("--lr-critic", type=float, default=Config.lr_critic,
                     help="peak Adam LR of the critic optimizer. Resume-tunable.")
+    ap.add_argument("--weight-decay", type=float, default=Config.weight_decay,
+                    help="AdamW weight decay on weight matrices (resume-tunable)")
     ap.add_argument("--lr-warmup-iters", type=int, default=Config.lr_warmup_iters,
                     help="linear LR warmup from 0 over this many iterations")
     ap.add_argument("--lr-decay-iters", type=int, default=Config.lr_decay_iters,
@@ -248,6 +250,7 @@ def main():
                   pool_frac=args.pool_frac, pfsp_mode=args.pfsp_mode,
                   league_size=args.league_size, league_every=args.league_every,
                   lr_actor=args.lr_actor, lr_critic=args.lr_critic,
+                  weight_decay=args.weight_decay,
                   lr_warmup_iters=args.lr_warmup_iters, lr_decay_iters=args.lr_decay_iters,
                   lr_min_frac=args.lr_min_frac, grad_clip_actor=args.grad_clip_actor,
                   grad_clip_critic=args.grad_clip_critic, amp=args.amp,

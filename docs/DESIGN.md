@@ -1103,6 +1103,7 @@ What a token carries that v3 rows did not:
 | Permanent vs until-end-of-turn text change | one "altered" bit | `txt_perm`, `txt_eot` |
 | Phased out | not encoded | `phased` |
 | Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom) |
+| Which own hand card the opponent has seen | not encoded | `opp_knows` |
 | Land played this turn | not encoded | `land_played` global per player |
 | The acting seat's in-progress compound arrangement | builder progress scalar | `placed_a`/`placed_b`, `place_pos`, `focus`, pending blocks |
 
@@ -1119,8 +1120,11 @@ the opponent's decision context is hidden (only the pending type and whose decis
 it is are public; Fact or Fiction piles are face up and shown).
 
 The critic view is p1-oriented, sees both hands and every pending decision's
-context, has no library tokens, and carries exact per-name library counts in its
-globals. It also carries who controls each seat (learner, past self, random,
+context, gets the true top eight library cards as library tokens (with depth), and
+carries exact per-name library counts in its globals. Counts alone look the same
+for every library order, so without the top cards a committed scry, put-back or
+reorder could not change the critic's value and those decisions earned credit only
+through the final outcome. It also carries who controls each seat (learner, past self, random,
 attacker, or which heuristic version, the last read off the engine state) and the
 training scenario, if any: the same board is a likely win against heuristic v1.0
 and a coin flip in the mirror, and a scenario's terminator changes what winning
@@ -1156,8 +1160,10 @@ width, is saved in each checkpoint and loaders refuse a mismatch.
 
 1. **Card encoder**: name embedding (a bias-free linear over the one-hot) plus a
    feature MLP (GELU), summed, LayerNorm; padding tokens zeroed.
-2. **[CLS]** projected from the globals.
-3. **Pre-LN transformer blocks** (`--tf-layers`, SDPA). The attention mask is the key
+2. **[CLS]** projected from the globals, then LayerNorm.
+3. **Pre-LN transformer blocks** (`--tf-layers`, SDPA, QK-norm: queries and keys
+   LayerNormed per head, so attention logits cannot grow without bound over a long
+   run). The attention mask is the key
    padding mask plus a learned per-head, per-layer scalar on each of four relational
    incidence matrices read off the link fields: stack object -> its target, target ->
    stack object, blocker -> attacker, attacker -> blocker. [CLS] is always a valid
@@ -1165,22 +1171,27 @@ width, is saved in each checkpoint and loaders refuse a mismatch.
 4. **Context**: per-zone masked mean and max pooling (max via `scatter_reduce` over
    zone ids, no (B, T, Z, d) broadcast), [CLS] and the globals through a residual MLP.
 
-**Pointer head** (`models/policy.py`): hand-slot actions (play, alternative cost,
-cycle) read the hand card's token; land-tap and ability actions the permanent's
-token; PICK_SINGLE / PICK_A / PICK_B the candidate's token (one shared head pass
-over all three, each family reading its own output column); `name_card` the name
-embedding after it cross-attends over the card tokens (plus a null key from the
-context), so naming the top card can find the known top library token. Each family's head is an MLP over `k(token) + q(context)` shared
-across slots, so a slot index carries no meaning of its own. All other actions are a
-linear head on the context. Logits are cast to fp32 before masking with -1e9, so
-masked entries underflow to exactly zero probability and entropy stays clean.
+**Pointer head** (`models/policy.py`): one token head, an MLP over
+`k(token) + q(context)`, scores every token for all pointer columns at once: hand
+actions (play, alternative cost, cycle), land tap and the two ability slots,
+PICK_SINGLE, PICK_A, PICK_B, and a pile-worth column. Each slot action gathers its
+column from the token the index map names, so a slot index carries no meaning of its
+own. The head is pointwise over tokens, so this equals scoring the 150 gathered slots,
+at W tokens instead. `name_card` scores the name embedding after it cross-attends
+over the card tokens (plus a null key from the context), so naming the top card can
+find the known top library token. FOF_CHOOSE adds, per pile, the sum of its tokens'
+pile-worth to a context term. All other actions are a linear head on the context.
+Output layers start at orthogonal gain 0.01 with zero bias, so every legal action
+starts equally likely. Logits are cast to fp32 before masking with -1e9, so masked
+entries underflow to exactly zero probability and entropy stays clean.
 
 **Critic** (`models/estimators.py`): backbone context -> trunk (`--critic-hidden`)
 -> value logit and deckout-winner aux logit, both on the trunk's last hidden layer.
 
 ### 6.3 Training
 
-- **Separate optimizers** for actor and critic (Adam), each with its own gradient
+- **Separate optimizers** for actor and critic (AdamW, `--weight-decay` 0.01 on
+  weight matrices only, not biases, norms or the relational table), each with its own gradient
   clip, on a shared schedule: linear warmup over `--lr-warmup-iters`, then optional
   cosine decay to `--lr-min-frac` by `--lr-decay-iters`. The schedule is re-asserted
   every iteration, so resuming with a new peak LR takes effect immediately.
@@ -1189,16 +1200,28 @@ masked entries underflow to exactly zero probability and entropy stays clean.
   entropy and clip fraction by about a quarter. The critic trains on every step.
   Advantages are normalised over choice steps.
 - **Length buckets**: tokens are front-packed and rows average about 36 of 95 token
-  slots, so the update groups rows by token extent (`token_buckets`, default
-  widths 48 and 72, then 95), draws minibatches within a group, runs each at its
-  group's width, and shuffles the minibatch order across groups. A group under half
-  a minibatch joins the next wider one. Trimming is exact (the tail is padding) and
-  `torch.compile` sees one shape per width. The value pass and local CPU inference
-  trim the same way; the CUDA-graph inference server stays at full width.
+  slots. Each optimizer step is a uniform random minibatch, split by token extent
+  (`token_buckets`, default widths 48 and 72, then 95) into micro-batches that run at
+  their bucket's width and accumulate gradients; a micro under an eighth of the
+  minibatch joins the next wider one. Trimming is exact (the tail is padding) and
+  `torch.compile` sees one shape per width. An earlier version drew whole
+  minibatches within one bucket: as token count tracks game phase, every step was
+  all early game or all late game, and the gradient-noise-scale probe (which assumes
+  IID minibatches) read high. The value pass and local CPU inference trim the same
+  way; the CUDA-graph inference server stays at full width.
 - **Consistency pairs** (`--critic-consistency`) are adjacent same-seat steps within
   a turn where the first is a mana-payment step (the in-pay global). Each pair rides
-  in the length group wide enough for both rows and in the same forward pass as its
-  minibatch.
+  in the narrowest micro wide enough for both rows, in the same forward pass. The
+  penalty is a pair sum over the mean pairs per minibatch, so every pair weighs the
+  same wherever it lands.
+- **Credit**: `gamma` 1. The reward is the terminal result and the critic predicts
+  undiscounted P(win), so any gamma below 1 adds -(1 - gamma) V per step to the TD
+  error, which rewards a losing seat for extra steps; `max_decisions` bounds stalling.
+  `lam` stays 0.95 pending calibration (it counts forced steps too).
+- **Fresh-run regime**: `deploy/train-v4.args` (v3's late-run flags such as
+  scenario self-play 0.6 and consistency 25 do not suit an untrained net). The LR
+  decays by cosine over 200k iterations, entropy anneals to 0.008 over 195k, and the
+  past-self ring takes a snapshot every report until full, then every eighth.
 - **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
   accumulated on the device with one host sync per update, and the
   gradient-noise-scale probe only every `--gns-every` iterations.
@@ -1288,6 +1311,24 @@ Halving `ctx_dim` buys back about one transformer layer: 3 layers at 256 run at
 the speed of 2 layers at 512. Each layer costs ~0.4 s of update; `ctx_dim` 512 ->
 256 saves ~0.2 s. Throughput does not say which learns better; that needs a
 training comparison.
+
+**Pre-run batch B** (3 layers, ctx 256, `--compile`, same protocol): one fused
+token head, QK-norm, AdamW, critic library tokens, and IID minibatches split into
+per-width micro-batches. 1300 it/h, 2.08 s update per iteration, at 5868 rows per
+iteration against 5048 for the 3 x 256 row above: about 7% more update time per
+row. On one captured 7.9k-row batch, micro-batches took 1.84 s per update against
+2.87 s for the same minibatches at full width, so the split keeps most of the
+trimming gain; folding micros under a third of the minibatch instead of an eighth
+changed nothing (1.86 s). A shared per-zone bottleneck before the context MLP
+(Linear 2d -> 32 per zone; actor 2.00M -> 1.49M parameters) was not faster (1168
+it/h) and is not in the code; whether it learns as well is untested.
+
+The first run of this batch also exposed a transport race that predates v4: the
+games of one worker chunk share a pooled shared-memory block, and
+`RolloutBuffer.release` returned its id once per game, so `recycle` queued it
+twice and two workers wrote into one block at once. Corrupt rows (zero occupancy,
+zeroed index map, garbage masks) reached the update, and one indexed past its
+token width. Block ids are now returned once each.
 
 Profiling the update on a captured batch found three costs that shape the code:
 

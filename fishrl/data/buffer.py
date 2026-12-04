@@ -188,8 +188,11 @@ class RolloutBuffer:
     def release(self) -> list:
         """Drop the per-step arrays and columnar backing (shared-memory views under
         parallel collection) once the batch tensors exist. Returns the pooled block
-        ids the columns lived in (for ParallelCollector.recycle)."""
-        ids = [c["_blk"] for c in self.cols if isinstance(c, dict) and "_blk" in c]
+        ids the columns lived in (for ParallelCollector.recycle), each once: the games
+        of one worker chunk share a block, and a block id queued twice is handed to
+        two workers at once, each overwriting the other's games mid-transport."""
+        ids = list(dict.fromkeys(c["_blk"] for c in self.cols
+                                 if isinstance(c, dict) and "_blk" in c))
         self._steps = []
         self.cols = []
         self._colcache = {}

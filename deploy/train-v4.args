@@ -1,0 +1,1 @@
+--scenario-pool --pool-frac 0.6 --warmup-games 16 --league-every 8 --games-per-iter 32 --minibatch 1024 --critic-epochs 1 --critic-consistency 2 --critic-deckout-aux 0.1 --text-change guided --lr-decay-iters 200000 --ent-anneal-iters 195000 --ent-end 0.008

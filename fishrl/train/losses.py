@@ -28,3 +28,10 @@ def outcome_bce(logit, y_p1, valid):
     w = valid.sum().clamp(min=1.0)
     return (per * valid).sum() / w
 
+
+
+def outcome_bce_sum(logit, y_p1, valid):
+    """outcome_bce's numerator: the masked SUM (the caller divides by the minibatch's
+    valid count, so micro-batches of one minibatch add up to its mean)."""
+    per = Fn.binary_cross_entropy_with_logits(logit, y_p1, reduction="none")
+    return (per * valid).sum()

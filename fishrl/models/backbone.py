@@ -79,13 +79,17 @@ class CardEncoder(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-LN transformer block with an additive attention bias."""
+    """Pre-LN transformer block with an additive attention bias. Queries and keys are
+    LayerNormed per head (QK-norm), which bounds the attention logits over a long
+    run instead of letting them grow until the softmax saturates."""
 
     def __init__(self, d: int, heads: int, ffn_mult: int = 4):
         super().__init__()
         self.h = heads
         self.ln1 = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d)
+        self.q_ln = nn.LayerNorm(d // heads)
+        self.k_ln = nn.LayerNorm(d // heads)
         self.proj = nn.Linear(d, d)
         self.ln2 = nn.LayerNorm(d)
         self.ffn = nn.Sequential(nn.Linear(d, ffn_mult * d), nn.GELU(), nn.Linear(ffn_mult * d, d))
@@ -93,6 +97,7 @@ class Block(nn.Module):
     def forward(self, x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         B, L, d = x.shape
         q, k, v = self.qkv(self.ln1(x)).view(B, L, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+        q, k = self.q_ln(q), self.k_ln(k)
         a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
         x = x + self.proj(a.transpose(1, 2).reshape(B, L, d))
         return x + self.ffn(self.ln2(x))

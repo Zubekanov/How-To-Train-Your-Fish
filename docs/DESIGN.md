@@ -1197,7 +1197,7 @@ and `config` holds the architecture keys (`d_model`, `tf_layers`, `tf_heads`,
 
 ### 6.6 Throughput gate
 
-End-to-end iterations per hour on the Linux dev box (16 collector workers, pipelined
+End-to-end iterations per hour on the training PC (Linux, 16 collector workers, pipelined
 collection, RTX 3060 12 GB), real `deploy/train.args` regime, fresh nets, league
 pre-filled with 8 frozen past-selves so the full opponent mix (self, past-selves
 on CPU, heuristic ladder, scenarios) is live from iteration 1. 40 iterations,
@@ -1223,8 +1223,7 @@ v4 rows use the inference server. Reading it:
 - At 0 layers v4 is faster than v3; each transformer layer then adds ~1 s of
   update per iteration in eager mode.
 - `--compile` (inductor, dynamic batch dimension) takes ~40 s to compile once, then
-  cuts the update ~30%. It needs Triton: on Windows that is the separate
-  `triton-windows` package, so it is off by default and untested on the training PC.
+  cuts the update ~30%. It needs Triton (bundled with Linux PyTorch wheels).
 - Remaining levers on the update: fewer `ppo_epochs`, a larger `minibatch`, or a
   smaller `d_model`/`ctx_dim`.
 

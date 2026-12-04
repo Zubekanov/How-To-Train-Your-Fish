@@ -19,29 +19,24 @@ from fishrl.obs.encoder import (ACTOR_GLOBALS, CRITIC_GLOBALS, TOKENS_DIM, encod
 
 
 def _reference_bookkeeper(g, viewer: str) -> tuple:
-    """Independent re-derivation of (belief, remaining), kept deliberately different
-    in style from the production code."""
+    """Independent re-derivation of (belief, remaining) from GROUND TRUTH: remaining is
+    the per-name count of cards the viewer cannot identify (unknown opponent-hand cards
+    and unknown library slots). The production code must reach the same numbers from
+    the viewer's own information alone; any card it fails to see, or sees twice, shows
+    up here as a mismatch."""
     opp = "p2" if viewer == "p1" else "p1"
     obj = g.objects
     known = Counter(obj[iid].name for iid in g.players[opp].hand
                     if viewer in (obj[iid].known_by or []))
-    vis = []
-    vis += [obj[iid].name for iid in g.players[viewer].hand]
-    for pid in ("p1", "p2"):
-        vis += [obj[iid].name for iid in g.players[pid].battlefield]
-    vis += [obj[iid].name for iid in g.graveyard]
-    vis += [obj[iid].name for iid in g.exile]
-    vis += [obj[s.source_instance_id].name for s in g.stack
-            if s.source_instance_id in obj]
-    vis += [obj[s.instance_id].name for s in g.library if s.known_by.get(viewer)]
-    visible = Counter(vis)
-    copies = Counter(o.name for o in obj.values())
+    hidden = Counter(obj[iid].name for iid in g.players[opp].hand
+                     if viewer not in (obj[iid].known_by or []))
+    hidden += Counter(obj[s.instance_id].name for s in g.library
+                      if not s.known_by.get(viewer))
     out = np.zeros(V.N_NAMES, dtype=np.float64)
     remaining = np.zeros(V.N_NAMES, dtype=np.float64)
     for name, idx in V.NAME_INDEX.items():
         out[idx] = known.get(name, 0)
-        remaining[idx] = max(copies.get(name, 0) - visible.get(name, 0)
-                             - known.get(name, 0), 0)
+        remaining[idx] = hidden.get(name, 0)
     fill = len(g.players[opp].hand) - out.sum()
     rem = remaining.astype(np.float32)
     if fill <= 0 or remaining.sum() <= 0:
@@ -89,6 +84,34 @@ def test_bookkeeper_matches_reference_and_properties():
             if viewer in (o.known_by or []) and o.name in V.NAME_INDEX:
                 known[V.NAME_INDEX[o.name]] += 1
         assert (bk + 1e-6 >= known).all()
+
+
+def test_bookkeeper_matches_ground_truth_at_every_decision():
+    """Every decision of a batch of random games, both viewers. Pins the cases that
+    once miscounted: an ability on the stack (its source is also in a zone), a spell
+    paused mid-resolution (in no zone), Fact or Fiction's revealed cards (set aside out
+    of the library), and Mystic Sanctuary's trigger (source both resolving and on the
+    battlefield)."""
+    hit = Counter()
+    for seed in range(12):
+        env = FishAEC(max_decisions=600)
+        env.reset(seed=seed)
+        rng = np.random.default_rng(seed)
+        for agent in env.agent_iter(max_iter=3000):
+            if env.terminations[agent] or env.truncations[agent]:
+                env.step(None)
+                continue
+            g = env.g
+            hit[g.pending.type if g.pending else None] += 1
+            hit["ability_on_stack"] += any(s.kind != "spell" for s in g.stack)
+            for viewer in ("p1", "p2"):
+                bk, rem = bookkeeper(g, viewer)
+                ref, ref_rem = _reference_bookkeeper(g, viewer)
+                np.testing.assert_array_equal(rem, ref_rem)
+                np.testing.assert_allclose(bk, ref, atol=1e-5)
+            env.step(int(rng.choice(np.flatnonzero(env.observe(agent)["action_mask"]))))
+    for case in ("ability_on_stack", "fof_split", "fof_choose", "reorder"):
+        assert hit[case] > 0, f"no {case} state reached; widen the seeds"
 
 
 def test_bookkeeper_exact_when_hand_fully_known():

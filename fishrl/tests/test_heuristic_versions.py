@@ -96,3 +96,30 @@ def test_league_checkpoint_restore_matches_by_name_across_new_anchor():
     assert by["heuristic"].games == 1 and by["heuristic"].wr < 0.5
     for fresh in ("heuristic_1_1", "heuristic_1_2", "heuristic_1_3"):
         assert by[fresh].games == 0 and by[fresh].wr == 0.5
+
+
+def test_heuristic_match_aborts_a_stranded_payment(monkeypatch):
+    """HeuristicMatch must cancel an empty-mask pay decision the way FishAEC does,
+    rather than hand the policy an all-zero mask (collection then broke out with
+    winner=None, a false truncation)."""
+    import numpy as np
+    import fishrl.spaces.masking as masking
+    from fishrl.opponents.heuristic import SEAT, HeuristicMatch
+
+    m = HeuristicMatch()
+    rng = np.random.default_rng(0)
+    for seed in range(20):
+        obs = m.reset(seed=seed)
+        done = False
+        while not done and not (m.g.pending is not None and m.g.pending.type == "pay"):
+            obs, _, done, _ = m.step(int(rng.choice(np.flatnonzero(obs["action_mask"]))))
+        if not done:
+            break
+    pend = m.g.pending
+    assert pend is not None and pend.type == "pay" and pend.player == SEAT
+    real = masking.atomic_mask
+    monkeypatch.setattr(masking, "atomic_mask",
+                        lambda g, p, mode: np.zeros_like(real(g, p, mode))
+                        if g.pending is pend else real(g, p, mode))
+    m._sync()
+    assert m.g.pending is not pend                       # the payment was cancelled

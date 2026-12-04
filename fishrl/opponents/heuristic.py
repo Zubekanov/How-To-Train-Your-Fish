@@ -14,7 +14,8 @@ import numpy as np
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.env.apply import apply_atomic
-from fishrl.env.driver import STOPS_MODES, is_terminal, terminal_winner
+from fishrl.env.driver import (STOPS_MODES, abort_stranded_payment, is_terminal,
+                               terminal_winner)
 from fishrl.obs.encoder import encode_observation
 from fishrl.spaces import action_space as A
 from fishrl.spaces.compound import COMPOUND_TYPES, CompoundBuilder
@@ -49,7 +50,8 @@ class HeuristicMatch:
 
     def _sync(self) -> None:
         """Ensure a compound builder exists iff p1's current pending needs one;
-        auto-resolve an empty-mask builder (empty-library scry/reorder)."""
+        auto-resolve an empty-mask builder (empty-library scry/reorder) and abort a
+        stranded payment, as FishAEC does."""
         while True:
             pend = self.g.pending
             if pend is not None and pend.player == SEAT and pend.type in COMPOUND_TYPES:
@@ -61,6 +63,9 @@ class HeuristicMatch:
                     continue
             else:
                 self._builder = None
+                if (pend is not None and pend.player == SEAT
+                        and abort_stranded_payment(self.g, self.text_change_mode)):
+                    continue
             return
 
     def _obs(self) -> dict:

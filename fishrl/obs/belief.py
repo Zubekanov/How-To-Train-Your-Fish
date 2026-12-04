@@ -63,7 +63,8 @@ def bookkeeper(g, viewer: str) -> tuple[np.ndarray, np.ndarray]:
       * remaining  = deck copies - visible - known, with visible = every card whose
                      identity the viewer can see AND that cannot be in the opponent's
                      hand (own hand, both battlefields, graveyard, exile, stack
-                     sources, viewer-known library slots),
+                     sources, viewer-known library slots, a spell paused
+                     mid-resolution, Fact or Fiction's revealed cards), each card once,
       * handn      = the opponent's public hand size.
     remaining is non-negative by construction. If the viewer accounts for every unseen
     card (remaining_total == 0) the proportional term is zero and belief == known."""
@@ -78,13 +79,22 @@ def bookkeeper(g, viewer: str) -> tuple[np.ndarray, np.ndarray]:
             idx = V.NAME_INDEX.get(o.name)
             if idx is not None:
                 known[idx] += 1.0
-    name_counts_into(g, g.players[viewer].hand, visible)
+    # Instance ids, as a set: a card is counted once however many places name it.
+    seen = set(g.players[viewer].hand)
     for pid in ("p1", "p2"):
-        name_counts_into(g, g.players[pid].battlefield, visible)
-    name_counts_into(g, g.graveyard, visible)
-    name_counts_into(g, g.exile, visible)
-    name_counts_into(g, (s.source_instance_id for s in g.stack), visible)
-    name_counts_into(g, (s.instance_id for s in g.library if s.known_by.get(viewer)), visible)
+        seen.update(g.players[pid].battlefield)
+    seen.update(g.graveyard)
+    seen.update(g.exile)
+    seen.update(s.source_instance_id for s in g.stack)
+    seen.update(s.instance_id for s in g.library if s.known_by.get(viewer))
+    ctx = (g.pending.context or {}) if g.pending is not None else {}
+    if ctx.get("resolving"):
+        # A spell paused mid-resolution is off the stack and not yet in the graveyard.
+        seen.add(ctx["resolving"])
+    # Fact or Fiction's revealed cards are set aside face up, out of the library.
+    for key in ("revealed", "pile1_ids", "pile2_ids"):
+        seen.update(ctx.get(key, ()))
+    name_counts_into(g, seen, visible)
     fill = len(g.players[opp].hand) - float(known.sum())
     remaining = np.maximum(copies - visible - known, 0.0)
     rtot = float(remaining.sum())

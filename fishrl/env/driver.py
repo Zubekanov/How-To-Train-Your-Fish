@@ -32,3 +32,23 @@ def is_terminal(g) -> bool:
 def terminal_winner(g):
     """Winning seat ("p1"/"p2") or None (draw / unfinished)."""
     return g.result.get("winner")
+
+
+def abort_stranded_payment(g, text_change_mode: str) -> bool:
+    """Cancel a pay decision that presents an empty mask; True if it did.
+
+    An empty mask would make the masked policy uniform and sample an illegal action.
+    If affordability gating ever lets a payment strand, every driver aborts it
+    transparently: the agent never sees a cancel action, so this is not a reversible
+    stall lever. Set FISH_DEBUG_STRAND to log each abort."""
+    from fishrl.spaces.masking import atomic_mask
+    pend = g.pending
+    if pend is None or pend.type != "pay":
+        return False
+    if int(atomic_mask(g, pend.player, text_change_mode).sum()) != 0:
+        return False
+    import os
+    if os.environ.get("FISH_DEBUG_STRAND"):
+        print(f"[STRAND] aborting empty-mask payment: ctx={pend.context}", flush=True)
+    E.cancel_payment(g, pend.player)
+    return True

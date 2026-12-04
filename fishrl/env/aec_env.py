@@ -15,7 +15,8 @@ from pettingzoo import AECEnv
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.env.apply import apply_atomic
-from fishrl.env.driver import STOPS_MODES, is_terminal, terminal_winner
+from fishrl.env.driver import (STOPS_MODES, abort_stranded_payment, is_terminal,
+                               terminal_winner)
 from fishrl.obs.encoder import OBS_DIM, encode_observation
 from fishrl.spaces import action_space as A
 from fishrl.spaces.compound import COMPOUND_TYPES, CompoundBuilder
@@ -159,16 +160,6 @@ class FishAEC(AECEnv):
                     continue
             else:
                 self._builder = None
-                # A pay decision must never present an empty mask (it would make the
-                # masked policy uniform and sample an illegal action). If affordability
-                # gating ever lets a payment strand, abort it transparently here — the
-                # agent never sees a cancel action, so this is not a reversible stall
-                # lever. Mirrors the empty-builder autofinalize above.
-                if pend.type == "pay" and int(atomic_mask(g, pend.player, self.text_change_mode).sum()) == 0:
-                    import os
-                    if os.environ.get("FISH_DEBUG_STRAND"):
-                        print(f"[STRAND] aborting empty-mask payment: ctx={pend.context}",
-                              flush=True)
-                    E.cancel_payment(g, pend.player)
+                if abort_stranded_payment(g, self.text_change_mode):
                     continue
             return

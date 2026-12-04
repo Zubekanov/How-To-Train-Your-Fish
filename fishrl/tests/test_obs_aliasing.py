@@ -370,7 +370,7 @@ def test_library_token_says_whose_draw_reaches_it(g):
     mine, theirs = (1.0, 0.0), (0.0, 1.0)
     assert owner(E.encode_observation(g, "p1")) == [theirs, mine, theirs]    # p2 draws next
     assert owner(E.encode_observation(g, "p2")) == [mine, theirs, mine]
-    assert owner(E.encode_critic(g)) == [theirs, mine] * 4               # the true top eight
+    assert owner(E.encode_critic(g)) == [theirs, mine] * (E.LIB_SLOTS // 2)   # the true top LIB_SLOTS
     g.current_step = "upkeep"
     assert owner(E.encode_observation(g, "p1")) == [mine, theirs, mine]
     g.active_player = None                                # pregame: no play order yet

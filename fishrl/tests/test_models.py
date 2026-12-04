@@ -6,6 +6,7 @@ import torch
 from fishrl.env.aec_env import FishAEC
 from fishrl.models.estimators import Critic
 from fishrl.models.policy import MaskedActor, masked_log_softmax
+from fishrl.obs import encoder as E
 from fishrl.obs.encoder import CRITIC_DIM, OBS_DIM, encode_critic
 from fishrl.spaces import action_space as A
 from fishrl.train.config import Config
@@ -147,10 +148,10 @@ def test_trimmed_width_matches_the_full_forward():
     x, m, c = _real_obs(seed=3, n=24)
     wa = int(token_lengths(x).max())
     wc = int(token_lengths(c).max())
-    assert wa < 95 and wc < 95                       # there is padding to skip
+    assert wa < E.T_CARD and wc < E.T_CARD           # there is padding to skip
     with torch.no_grad():
         full_a, full_c = actor.log_probs(x, m), critic(c)
-        for w in (wa, min(b for b in (48, 72, 95) if b >= wa)):
+        for w in (wa, min(b for b in (48, 72, E.T_CARD) if b >= wa)):
             assert torch.allclose(actor.log_probs(x, m, w), full_a, atol=1e-5)
         assert torch.allclose(critic(c, wc), full_c, atol=1e-5)
 

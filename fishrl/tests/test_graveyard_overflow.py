@@ -29,7 +29,7 @@ def _game(n_gy: int, seed=5):
 
 
 def _overflowing_game(extra: int = 30, seed=5):
-    """The 80-card pool alone cannot outgrow the 95-token budget, so mill the whole
+    """The 80-card pool alone cannot outgrow the T_CARD-token budget, so mill the whole
     library and then append `extra` cloned cards (fresh instance ids) to the
     graveyard until it overflows."""
     g = _game(0, seed)

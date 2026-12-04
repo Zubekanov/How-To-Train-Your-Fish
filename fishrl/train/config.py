@@ -182,7 +182,7 @@ class Config:
     minibatch: int = 1024
     # Token-length bucket widths for the PPO update (T_CARD is the implicit last).
     # Minibatches are drawn within a bucket and run at its width; rows average
-    # ~36 of 95 token slots, so most of the transformer's work was padding.
+    # ~36 of 97 token slots, so most of the transformer's work was padding.
     token_buckets: tuple = (48, 72)
     # Separate actor / critic optimizers (Adam), each with its own gradient clip, on a
     # shared schedule: linear warmup over lr_warmup_iters, then cosine decay to

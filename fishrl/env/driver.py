@@ -17,17 +17,21 @@ ALL_STEPS = list(E._STEPS)
 # Priority-stop profiles seeded at reset via engine.set_player_stops. Besides its
 # stops a seat is always asked when an opponent's object is on the stack.
 #   "default" -- own upkeep (before the draw: a tutor or a mill decides what is
-#                drawn), own main phases and own combat (after attackers and after
-#                blockers are declared), plus the windows of the opponent's turn a
-#                player acts in: their upkeep (before the draw), beginning of combat
-#                (before attackers), after attackers, after blockers, and their end step.
+#                drawn), own main phases, own combat (after attackers and after
+#                blockers are declared) and own end step (instants after the opponent
+#                has passed in main 2), plus the windows of the opponent's turn a
+#                player acts in: their upkeep (before the draw), their draw step (after
+#                it: a Metamorphose there makes their fish the next draw), beginning of
+#                combat (before attackers), after attackers, after blockers, and their
+#                end step.
 #   "full"    -- every step of both turns (ablations).
 # A grant with nothing to choose never reaches the agent (see `pass_idle_priority`),
 # so a stop only costs a decision when the seat could actually do something.
 STOPS_MODES = {
-    "default": {"mine": ["upkeep", "main1", "declare_attackers", "declare_blockers", "main2"],
-                "theirs": ["upkeep", "begin_combat", "declare_attackers", "declare_blockers",
-                           "end"]},
+    "default": {"mine": ["upkeep", "main1", "declare_attackers", "declare_blockers", "main2",
+                         "end"],
+                "theirs": ["upkeep", "draw", "begin_combat", "declare_attackers",
+                           "declare_blockers", "end"]},
     "full": {"mine": list(ALL_STEPS), "theirs": list(ALL_STEPS)},
 }
 _COMBAT_STEPS = ("declare_attackers", "declare_blockers", "combat_damage")

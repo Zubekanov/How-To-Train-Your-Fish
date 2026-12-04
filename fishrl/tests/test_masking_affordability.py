@@ -416,3 +416,51 @@ def test_identical_triggers_are_ordered_once():
         trig(0, fish[0], "sacrifice"), trig(1, fish[1], "sacrifice"), trig(2, other, "look")]})
     m = M.atomic_mask(g, "p1")
     assert [int(m[A.aid("PICK_SINGLE", k)]) for k in range(3)] == [1, 0, 1]
+
+
+def test_typed_lands_may_float_under_an_opposing_land_mode_vision_charm():
+    """An opposing Vision Charm in its land mode targets nothing but may retype every
+    Island: floating their blue in response is offered (one of two identical Islands),
+    an untyped land is not, and the mill mode offers nothing."""
+    from fishrl.forgetful_fish.state import StackObject
+    g = _game()
+    _put(g, "Island", "Basic Land - Island")
+    _put(g, "Island", "Basic Land - Island")
+    _put(g, "Svyelunite Temple", "Land")
+    g.players["p1"].hand.append(_obj(g, "Memory Lapse"))            # something to spend on
+    charm = _obj(g, "Vision Charm", pid="p2")
+    g.objects[charm].chosen = {"mode": "land"}
+    g.stack = [StackObject("s1", kind="spell", source_instance_id=charm, controller="p2")]
+    g.pending = PendingDecision(type="priority", player="p1")
+    legal = lambda: {A.decode(int(a)) for a in np.flatnonzero(M.atomic_mask(g, "p1"))}  # noqa: E731
+    assert ("TAP_LAND", 0) in legal()
+    assert ("TAP_LAND", 1) not in legal() and ("TAP_LAND", 2) not in legal()
+    g.objects[charm].chosen = {"mode": "mill"}
+    assert not {a for a in legal() if a[0] == "TAP_LAND"}
+
+
+def test_paying_with_the_land_the_spell_targets_is_its_own_choice():
+    """Crystal Spray on your own Island: tapping that Island to pay (before it stops
+    making blue) differs from tapping its untargeted twin, so both are offered."""
+    g = _game()
+    _put(g, "Island", "Basic Land - Island")
+    target = _put(g, "Island", "Basic Land - Island")
+    _pay_pending(g, {"U": 1}, 0)
+    m = M.atomic_mask(g, "p1")
+    assert m[A.aid("TAP_LAND", 0)] == 1 and m[A.aid("TAP_LAND", 1)] == 0
+    g.pending.context["targets"] = [{"type": "object", "id": target}]
+    m = M.atomic_mask(g, "p1")
+    assert m[A.aid("TAP_LAND", 0)] == 1 and m[A.aid("TAP_LAND", 1)] == 1
+
+
+def test_fourteenth_hand_card_is_playable():
+    """Hands reach 14 in heuristic games (Day's Undoing, then draw spells): every slot
+    up to A.HAND is addressable, so the newest card can still be played."""
+    g = _game()
+    g.active_player = "p1"
+    g.current_step = "main1"
+    g.pending = PendingDecision(type="priority", player="p1", context={})
+    g.players["p1"].hand.extend(_obj(g, "Memory Lapse") for _ in range(13))
+    g.players["p1"].hand.append(_obj(g, "Island", "Basic Land - Island"))
+    assert A.HAND >= 14
+    assert M.atomic_mask(g, "p1")[A.aid("PLAY_HAND", 13)] == 1

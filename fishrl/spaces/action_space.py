@@ -19,7 +19,7 @@ the engine's completion function is only called once the builder is well-formed.
 from __future__ import annotations
 
 # ── Capacities (sized generously above realistic maxima for the 80-card pool) ──
-HAND = 12          # own hand slots (mulligan-7 + draws; Brainstorm peaks ~10)
+HAND = 16          # own hand slots (14 seen in heuristic games: Day's Undoing + draw spells)
 BF = 34            # own battlefield slots (lands + creatures)
 PICK_K = 64        # single-pick context list (library search / graveyard / names)
 CMP_K = 20         # compound working-list size (attackers/blockers ≤ creatures; hand ≤ 12)

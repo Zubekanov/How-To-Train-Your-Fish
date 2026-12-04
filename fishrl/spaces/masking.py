@@ -18,8 +18,9 @@ oscillation is a counted decision with zero game progress):
     is always mandatory-count, so the agent simply picks.
 
 Mana is made inside a payment, where the pay mask offers every source a cost can
-use. At priority the one exception is a source an opposing spell or ability targets
-(`_mana_from_targeted`): floating its mana, or sacrificing it, answers the spell.
+use. At priority the exception is a source an opposing spell or ability is about to
+change (`_mana_from_targeted`): one it targets, or a typed land under an opposing
+land-mode Vision Charm. Floating its mana, or sacrificing it, answers the spell.
 
 Priority/pay legality is read from :func:`state.current_view` (which already
 refines play/cycle/ability timing for the viewer); decision legality is read from
@@ -139,12 +140,16 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     played card does not: the engine credits a play to the copy the opponent knew
     (`_reconcile_played_name`), so either copy leaves the same knowledge behind. A
     permanent that something on the stack targets is not its untargeted twin: tapping
-    or sacrificing the one about to be removed is a different play."""
+    or sacrificing the one about to be removed is a different play, and so is paying
+    with the land the spell being paid for targets."""
     me = g.players[viewer]
     obj = g.objects
     pkeys = [card_key(obj[iid]) for iid in me.hand[:A.HAND]]
     ckeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
     targeted = stack_targets(g)
+    if pend_targets := ((g.pending.context or {}).get("targets") if g.pending is not None
+                        and g.pending.type == "pay" else None):
+        targeted |= {t.get("id") for t in pend_targets}   # the spell being paid for
     own_turn = viewer == g.active_player
     bkeys = [("iid", iid) if iid in targeted else card_key(obj[iid], own_turn)
              for iid in me.battlefield[:A.BF]]
@@ -317,19 +322,36 @@ def _mana_sink(g, viewer: str) -> bool:
                for iid in me.battlefield for spec in PERMANENT_ABILITIES.get(obj[iid].name, ()))
 
 
+def _vision_land_pending(g, viewer: str) -> bool:
+    """Whether an opposing Vision Charm in its land mode is on the stack. It targets
+    nothing, but on resolution it may retype every land of one type (its types are
+    chosen then), so each land with a land type it could name is under threat."""
+    obj = g.objects
+    return any(so.controller != viewer and so.kind == "spell"
+               and so.source_instance_id in obj
+               and obj[so.source_instance_id].name == "Vision Charm"
+               and (obj[so.source_instance_id].chosen or {}).get("mode") == "land"
+               for so in g.stack)
+
+
 def _mana_from_targeted(g, viewer: str, m) -> None:
-    """At priority, a mana source that an opposing spell or ability targets may be
-    used before the spell takes it. Sacrificing it leaves the spell without a target.
-    Tapping it floats the mana until the step ends, which is a choice only for a seat
-    with something to spend it on."""
+    """At priority, a mana source that an opposing spell or ability is about to change
+    may be used first: one the spell targets, or, under an opposing land-mode Vision
+    Charm, any land with a land type it could name. Sacrificing a targeted source
+    leaves the spell without a target. Tapping a source floats the mana until the step
+    ends, which is a choice only for a seat with something to spend it on."""
     pend = g.pending
     if pend is None or pend.player != viewer:
         return
+    obj = g.objects
     targeted = {t.get("id") for so in g.stack if so.controller != viewer
                 for t in (so.targets or ())}
+    if _vision_land_pending(g, viewer):
+        targeted |= {iid for iid in g.players[viewer].battlefield
+                     if _is_land_tl(obj[iid].type_line)
+                     and any(change_relevant(obj[iid], t) for t in A.LAND_TYPES)}
     if not targeted:
         return
-    obj = g.objects
     sink = _mana_sink(g, viewer)
     slot = {iid: i for i, iid in enumerate(g.players[viewer].battlefield)}
     for iid, action, _sym, _amt in _mana_options(g, viewer, None):

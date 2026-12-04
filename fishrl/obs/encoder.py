@@ -19,9 +19,9 @@ Tokens are packed on the CPU: occupied cards only, zone by zone in priority orde
 (own hand, own battlefield, stack and the spell being resolved, opponent
 battlefield, opponent hand, known library, decision candidates, exile, graveyard),
 each carrying its zone as a one-hot field. The forgetful-fish pool is 80 physical cards with no tokens, so with up to
-six stack-ability duplicates and a few off-table candidates T_CARD = 95 never
+eight stack-ability duplicates and a few off-table candidates T_CARD = 97 never
 truncates in practice; if it ever would, the graveyard tail (value-ordered) goes
-first. The model appends a [CLS] token (sequence length 96).
+first. The model appends a [CLS] token (sequence length 98).
 
 The index map tells the model which token each slot-indexed action refers to:
 hand slot i, battlefield slot i, PICK_SINGLE k, PICK_A k, PICK_B k (-1 = none), plus
@@ -56,10 +56,10 @@ ZONE_INDEX = {z: i for i, z in enumerate(ZONES)}
 N_ZONES = len(ZONES)
 STACK_KINDS = ("spell", "triggered", "activated")
 MODE_VOCAB = sorted({m["key"] for spec in MODAL_SPELLS.values() for m in spec})
-L_STACK = 6           # stack tokens = the top six objects; also the stack link-id width
+L_STACK = 8           # stack tokens = the top eight objects; also the stack link-id width
 L_COMBAT = 10         # attacker link ids (creatures are Dandâns; the deck has ten)
-T_CARD = 95           # card tokens per observation (+ [CLS] in the model = 96)
-LIB_SLOTS = 8         # library tokens shown, nearest the top first
+T_CARD = 97           # card tokens per observation (+ [CLS] in the model = 98)
+LIB_SLOTS = 12        # library tokens shown, nearest the top first
 
 
 def _layout(fields):

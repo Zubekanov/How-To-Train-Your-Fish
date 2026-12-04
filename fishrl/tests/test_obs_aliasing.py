@@ -630,17 +630,28 @@ def test_picks_left_counts_down(g):
     assert _glob(two, "picks_left")[0] == 0.25 and _glob(one, "picks_left")[0] == 0.125
 
 
-def test_last_controller_of_a_shared_zone_card_is_not_encoded(g):
-    """A card in the library or graveyard keeps the controller it last had on the
-    engine object. That is no fact about the game: the two encode identically."""
+def test_mine_follows_the_zone_not_the_last_controller(g):
+    """The engine object's controller is whoever last played the card. In a hand it
+    is stale, in the library or graveyard it means nothing: `mine` says whose zone
+    the token is in, so copies of a card encode alike."""
     top = g.library[0]
     top.known_by = {"p1": True}
     in_gy = _take(g, "Brainstorm")
     g.graveyard.append(in_gy)
+    held = _to_hand(g, "Island", "p1")
+    theirs = _to_hand(g, "Island", "p2", known_by=["p1", "p2"])
+    cards = (top.instance_id, in_gy, held, theirs)
 
     def encode(controller):
-        g.objects[top.instance_id].controller = controller
-        g.objects[in_gy].controller = controller
+        for iid in cards:
+            g.objects[iid].controller = controller
         return E.encode_observation(g, "p1")
 
-    assert np.array_equal(encode("p1"), encode("p2"))
+    vec = encode("p1")
+    for other in ("p2", None):
+        assert np.array_equal(vec, encode(other))
+    rows = _rows(vec)
+    mine = lambda zone: {float(r[E.F["mine"]]) for r in rows                  # noqa: E731
+                         if r[E.F_ZONE + E.ZONE_INDEX[zone]]}
+    assert mine("own_hand") == {1.0} and mine("opp_hand") == {0.0}
+    assert mine("library") == {0.0} and mine("graveyard") == {0.0}

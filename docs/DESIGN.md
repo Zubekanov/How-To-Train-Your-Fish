@@ -1166,9 +1166,11 @@ the compound-builder progress (critic rows no longer carry that always-zero colu
 **Interchangeable choices are offered once** (keys in `spaces/candidates.py`,
 applied by `spaces/masking.py` and `spaces/compound.py`): only the first slot of
 each class of identical cards is legal per action (same name, effective text and
-text-change history, stats, damage, counters, tapped/summoning-sick/phased state; a
-hand card also keys on whether its owner's opponent knows it, a bit its token
-carries as `opp_knows`, since playing the seen copy reveals less). This holds at
+text-change history, stats, damage, counters, tapped/summoning-sick/phased state). A
+hand card that is cycled, put back, discarded or bottomed also keys on whether its
+owner's opponent knows it, a bit its token carries as `opp_knows`, since letting go
+of the seen copy reveals less. A played card does not: the engine credits a play to
+the copy the opponent knew, so either copy leaves the same knowledge behind. This holds at
 priority, while paying, for single picks (Mystical Tutor's hidden library cards per
 name, graveyard and put-from-hand picks) and for compound picks (discard, put back,
 bottom, scry, reorder, Fact or Fiction split, attackers, blockers). A target also

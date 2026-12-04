@@ -131,14 +131,17 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     Two untapped Islands paying a cost, or two copies of Ponder in hand, are the same
     choice; offering both made the policy spread probability (and the entropy bonus
     reward) over a distinction that does not exist, and left their advantages to
-    noise. A hand card also keys on whether the opponent knows it (hand_key)."""
+    noise. A cycled card also keys on whether the opponent knows it (hand_key). A
+    played card does not: the engine credits a play to the copy the opponent knew
+    (`_reconcile_played_name`), so either copy leaves the same knowledge behind."""
     me = g.players[viewer]
     obj = g.objects
-    hkeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
+    pkeys = [card_key(obj[iid]) for iid in me.hand[:A.HAND]]
+    ckeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
     bkeys = [card_key(obj[iid]) for iid in me.battlefield[:A.BF]]
-    for fam in ("PLAY_HAND", "PLAY_HAND_ALT", "CYCLE_HAND"):
+    for fam, keys in (("PLAY_HAND", pkeys), ("PLAY_HAND_ALT", pkeys), ("CYCLE_HAND", ckeys)):
         seen = set()
-        for i, k in enumerate(hkeys):
+        for i, k in enumerate(keys):
             a = A.aid(fam, i)
             if m[a]:
                 if k in seen:

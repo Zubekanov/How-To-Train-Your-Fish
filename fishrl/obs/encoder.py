@@ -122,7 +122,8 @@ CRITIC_DIM = TOKENS_DIM + CRITIC_G
 # (the layout is a pure function of this module: no process-wide switches).
 def _layout_id() -> str:
     import hashlib
-    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD, "counts/10", "critic-lib-top",
+    spec = repr((CARD_FIELDS, ACTOR_GLOBALS, CRITIC_GLOBALS, INDEX_FIELDS, T_CARD, A.N,
+                 "counts/10", "critic-lib-top", "mine-by-zone", "picks/8",
                  V.CARD_NAMES, V.STEPS, V.PENDING_TYPES, ZONES, MODE_VOCAB,
                  V.CONTROLLERS, V.SCENARIO_NAMES))
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
@@ -402,9 +403,12 @@ def _write_globals(g_vec, layout: dict, g, viewer: str) -> None:
     g_vec[layout["ak_gy"][0]] = sum(1 for iid in g.graveyard if obj[iid].name == _AK) / 4.0
 
 
-# Zones no seat controls. A card there keeps the controller it last had, which means
-# nothing, so its tokens carry no `mine` bit: two copies of a card are the same token.
-_UNCONTROLLED = frozenset(("library", "graveyard", "exile", "cand"))
+# `mine` per zone: a hand or battlefield card is its holder's; a card in a zone no
+# seat controls is nobody's. The engine object's own controller field is whoever last
+# played the card, which says nothing in either case. Stack tokens keep the object's
+# controller (the caster, or the controller of an ability's source).
+_ZONE_MINE = {"own_hand": 1.0, "own_bf": 1.0, "opp_hand": 0.0, "opp_bf": 0.0,
+              "library": 0.0, "graveyard": 0.0, "exile": 0.0, "cand": 0.0}
 
 
 class _Packer:
@@ -426,8 +430,9 @@ class _Packer:
             return base
         _fill_zone(self.rows, base, objs, k, self.viewer)
         self.rows[base:base + k, F_ZONE + ZONE_INDEX[name]] = 1.0
-        if name in _UNCONTROLLED:
-            self.rows[base:base + k, F["mine"]] = 0.0
+        mine = _ZONE_MINE.get(name)
+        if mine is not None:
+            self.rows[base:base + k, F["mine"]] = mine
         where = self.where
         for i in range(k):
             iid = iids[i]
@@ -461,8 +466,9 @@ class _Packer:
         r = self.n
         _encode_obj_into(obj, self.viewer, self.rows[r])
         self.rows[r, F_ZONE + ZONE_INDEX[zone]] = 1.0
-        if zone in _UNCONTROLLED:
-            self.rows[r, F["mine"]] = 0.0
+        mine = _ZONE_MINE.get(zone)
+        if mine is not None:
+            self.rows[r, F["mine"]] = mine
         self.n += 1
         return r
 

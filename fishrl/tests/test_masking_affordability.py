@@ -8,7 +8,7 @@ import numpy as np
 
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.state import (
-    GameState, PlayerState, CardInstance, PendingDecision, PERMANENT_ABILITIES,
+    GameState, PlayerState, CardInstance, PendingDecision, PERMANENT_ABILITIES, play_card,
 )
 from fishrl.spaces import action_space as A
 from fishrl.spaces import masking as M
@@ -204,27 +204,6 @@ def test_pay_mask_keeps_lands_that_differ():
     assert m[A.aid("TAP_LAND", 2)] == 1
 
 
-def test_priority_mask_offers_one_of_two_identical_hand_cards():
-    """Two copies of the same card in hand are one cast, unless the opponent knows
-    one of them (casting the known copy reveals less)."""
-    from fishrl.forgetful_fish.state import CardInstance
-    g = _game()
-    g.active_player = "p1"
-    g.current_step = "main1"
-    g.pending = PendingDecision(type="priority", player="p1", context={})
-    ids = []
-    for _ in range(3):
-        iid = f"Island#h{len(g.objects)}"
-        g.objects[iid] = CardInstance(instance_id=iid, name="Island",
-                                      type_line="Basic Land - Island", controller="p1",
-                                      owner="p1", entered_this_turn=False)
-        g.players["p1"].hand.append(iid)
-        ids.append(iid)
-    g.objects[ids[2]].known_by = ["p2"]
-    m = M.atomic_mask(g, "p1")
-    assert [int(m[A.aid("PLAY_HAND", i)]) for i in range(3)] == [1, 0, 1]
-
-
 # ── affordability counts only ADDRESSABLE mana (the {U}-spell strand) ──────────
 def test_unaddressable_u_source_past_slot_cap_does_not_count():
     """A {U} source sitting past the action space's battlefield-slot cap (A.BF) has no
@@ -291,9 +270,11 @@ def test_search_library_offers_one_slot_per_hidden_name():
     assert sum(int(m[A.aid("PICK_SINGLE", k)]) for k in range(len(items))) == 2
 
 
-def test_hand_dedupe_keys_on_opponent_knowledge_only():
-    """The viewer's own entry in known_by does not split two identical hand cards;
-    the opponent's does, and the token shows it."""
+def test_identical_hand_cards_are_one_play():
+    """Three Islands in hand are one land drop, whichever the opponent has seen: the
+    engine credits a play to the seen copy, so every choice leaves the same knowledge
+    behind. The token still shows which copy the opponent knows."""
+    import copy
     from fishrl.obs.encoder import CARD_F, F, T_CARD, encode_observation
     g = _game()
     g.active_player = "p1"
@@ -304,9 +285,29 @@ def test_hand_dedupe_keys_on_opponent_knowledge_only():
     g.objects[ids[1]].known_by = ["p1"]
     g.objects[ids[2]].known_by = ["p1", "p2"]
     m = M.atomic_mask(g, "p1")
-    assert [int(m[A.aid("PLAY_HAND", i)]) for i in range(3)] == [1, 0, 1]
+    assert [int(m[A.aid("PLAY_HAND", i)]) for i in range(3)] == [1, 0, 0]
     rows = encode_observation(g, "p1")[:T_CARD * CARD_F].reshape(T_CARD, CARD_F)
     assert rows[:3, F["opp_knows"]].tolist() == [0.0, 0.0, 1.0]
+
+    def seen_after_playing(k):
+        h = copy.deepcopy(g)
+        assert play_card(h, "p1", ids[k])
+        return sorted("p2" in h.objects[i].known_by for i in h.players["p1"].hand)
+
+    assert seen_after_playing(0) == seen_after_playing(2) == [False, False]
+
+
+def test_put_from_hand_keys_on_what_the_opponent_knows():
+    g = _game()
+    ids = [_obj(g, "Island", "Basic Land - Island") for _ in range(3)]
+    g.players["p1"].hand.extend(ids)
+    g.objects[ids[1]].known_by = ["p1"]
+    g.objects[ids[2]].known_by = ["p1", "p2"]
+    g.pending = PendingDecision(type="put_from_hand", player="p1",
+                                context={"eligible": list(ids)})
+    items = M.single_list(g, g.pending)
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("PICK_SINGLE", k)]) for k in range(len(items))] == [1, 0, 1]
 
 
 def test_discard_offers_one_of_identical_hand_cards():

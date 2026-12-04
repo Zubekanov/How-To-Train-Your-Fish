@@ -114,7 +114,7 @@ library cards. This is what makes the privileged critic (below) sound rather tha
 
 ### 1.2 Masked action space
 
-A single flat `Discrete(289)` head (`fishrl/spaces/action_space.py`), with a legality mask
+A single flat `Discrete(301)` head (`fishrl/spaces/action_space.py`), with a legality mask
 supplied per decision. Illegal logits are set to `-1e9` before log-softmax
 (`models/policy.py:25-29`), so illegal actions receive zero probability and contribute no gradient.
 
@@ -122,7 +122,7 @@ Cards are addressed by **zone-slot index** — the ordinal position in the engin
 list — and resolved to a per-game UUID only at apply time (`action_space.py:9-14`). This gives the
 key invariant: **observation row *k* and action slot *k* always refer to the same card.**
 
-Capacities: `HAND=12`, `BF=34`, `PICK_K=64`, `CMP_K=20`, `ABIL_SLOTS=2`. Blocks: `PASS`,
+Capacities: `HAND=16`, `BF=34`, `PICK_K=64`, `CMP_K=20`, `ABIL_SLOTS=2`. Blocks: `PASS`,
 `PLAY_HAND`, `PLAY_HAND_ALT`, `CYCLE_HAND`, `TAP_LAND`, `ACTIVATE`, `ALLOC_MANA`,
 `CANCEL_PAY`, `PLAY_ORDER`, `MULLIGAN`, `FOF_CHOOSE`, `TEXT_CHANGE`, `PICK_SINGLE`, `PICK_NONE`,
 `TARGET_CANCEL`, `PICK_A`, `PICK_B`, `COMMIT`, `SHUFFLE`.
@@ -311,6 +311,21 @@ largest paired 95% margin is 0.9 points:
 v1.4 beats every other profile; v1.3.1 does more damage to the older ones than v1.4 does but
 loses to it. With `--islands` (both seats start with an Island) v1.3.2 is level with v1.3
 (50.8%) and v1.4 keeps its edge (67.7%).
+
+v3's `best.pt` (iteration 196,263) against each profile, 4,000 games per bot on fresh seeds,
+network in seat p1 and sampling its actions as the eval panel does, played with the v3 code
+it was trained under (commit `4d55fe8`) plus the three newer bot modules:
+
+| | v1.0 | v1.1 | v1.2 | v1.3 | v1.3.1 | v1.3.2 | v1.4 |
+|---|---|---|---|---|---|---|---|
+| best.pt win rate, % | 92.8 | 88.7 | 82.2 | 75.9 | 39.8 | 50.4 | 63.9 |
+| 95% margin, points | 0.8 | 1.0 | 1.2 | 1.3 | 1.5 | 1.5 | 1.5 |
+| mean turns | 25 | 27 | 29 | 30 | 48 | 42 | 31 |
+
+It beats v1.4, which was distilled from it, is level with v1.3.2 and loses to v1.3.1:
+every game against v1.3.1 ends on the library, a line v3 met only through v1.2. The network
+costs about 2 ms per decision on one CPU thread (150 to 190 decisions and 0.3 s a game),
+against the bots' 3 to 10 ms per game.
 
 A bot's own thinking is a small part of a game: 3 to 10 ms per game (v1.0 3.0, v1.1 5.4,
 v1.2 6.6, v1.3 8.5, v1.3.1 3.7, v1.3.2 9.5, v1.4 9.3) against 16 to 42 ms of engine time. In
@@ -1141,16 +1156,16 @@ be scored from the card it refers to.
 One token format serves both views (`obs/encoder.py`):
 
 ```
-[T_CARD = 95 card tokens x CARD_F] [globals] [index map (actor only)]
+[T_CARD = 97 card tokens x CARD_F] [globals] [index map (actor only)]
 ```
 
 Tokens are packed on the CPU: occupied cards only, zone by zone in priority order
 (own hand, own battlefield, stack top-first, opponent battlefield, opponent hand,
 known library, decision candidates, exile, graveyard), each carrying its zone as a
-one-hot field. The pool is 80 physical cards with no tokens, so with up to six
-stack-ability duplicates and a few off-table candidates 95 never truncates in
+one-hot field. The pool is 80 physical cards with no tokens, so with up to eight
+stack-ability duplicates and a few off-table candidates 97 never truncates in
 practice; if it would, the value-ordered graveyard tail goes first. The model adds a
-[CLS] token (sequence length 96). Packing on the CPU keeps every tensor shape static,
+[CLS] token (sequence length 98). Packing on the CPU keeps every tensor shape static,
 which the CUDA-graph inference server needs.
 
 What a token carries that v3 rows did not:
@@ -1205,7 +1220,7 @@ sees all of it: one library token per card name with its copy count, the eligibl
 names being the candidates.
 
 The critic view is p1-oriented, sees both hands and every pending decision's
-context, gets the true top eight library cards as library tokens (with depth and each
+context, gets the true top twelve library cards as library tokens (with depth and each
 seat's knowledge of them), and carries exact per-name library counts in its globals. Counts alone look the same
 for every library order, so without the top cards a committed scry, put-back or
 reorder could not change the critic's value and those decisions earned credit only
@@ -1256,9 +1271,9 @@ is reached exactly once and no build dead-ends.
 
 - **Stops** (`stops_mode="default"`): a seat gets priority in its own upkeep (a
   tutor or a mill there decides what the draw step gives it), main phases,
-  declare attackers and declare blockers, and in the opponent's upkeep, begin
-  combat, declare attackers, declare blockers and end step, plus whenever an opposing
-  object is on the stack.
+  declare attackers, declare blockers and end step, and in the opponent's upkeep,
+  draw step, begin combat, declare attackers, declare blockers and end step, plus
+  whenever an opposing object is on the stack.
 - **Idle grants are passed by the env** and never shown or recorded: a priority grant
   where PASS is the only legal action, and a combat-step grant with no attackers and
   an empty stack. The scripted-opponent match applies the same rule, and its decision
@@ -1266,7 +1281,8 @@ is reached exactly once and no build dead-ends.
 - **Casting or activating keeps priority**: the player passes as its own action, so
   it can respond to its own spell or ability.
 - **Mana abilities** are offered while paying a cost. At priority only a mana source
-  that an opposing spell or ability targets may be used: sacrificing it leaves the
+  that an opposing spell or ability is about to change may be used (one it targets, or
+  a typed land under an opposing land-mode Vision Charm): sacrificing it leaves the
   spell without a target, and tapping it floats the mana until the step ends, which
   is offered to a seat with something to spend mana on (a spell or a cycling card in
   hand, or a permanent's ability with a cost).
@@ -1331,9 +1347,9 @@ entries underflow to exactly zero probability and entropy stays clean.
   forced step has logp 0 and no gradient; including it diluted minibatches,
   entropy and clip fraction by about a quarter. The critic trains on every step.
   Advantages are normalised over choice steps.
-- **Length buckets**: tokens are front-packed and rows average about 36 of 95 token
+- **Length buckets**: tokens are front-packed and rows average about 36 of 97 token
   slots. Each optimizer step is a uniform random minibatch, split by token extent
-  (`token_buckets`, default widths 48 and 72, then 95) into micro-batches that run at
+  (`token_buckets`, default widths 48 and 72, then 97) into micro-batches that run at
   their bucket's width and accumulate gradients; a micro under an eighth of the
   minibatch joins the next wider one. Trimming is exact (the tail is padding) and
   `torch.compile` sees one shape per width. An earlier version drew whole

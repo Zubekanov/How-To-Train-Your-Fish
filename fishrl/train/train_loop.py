@@ -189,7 +189,13 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "deckout_aux_loss", "gns_b", "gns_tr_sigma", "gns_g2", "critic_consist_loss",
             "grad_norm_actor", "grad_norm_critic", "lr_scale")
     acc = {k: 0.0 for k in KEYS}
+    # finite contributions per key: a key that is NaN on some iterations (the GNS
+    # probe runs every gns_every iters, a diverged loss) is averaged over the
+    # iterations that produced it, not diluted by zeros over the whole window
+    acc_n = {k: 0 for k in KEYS}
     win_iters = win_T = 0
+    win_start_elapsed = 0.0        # total_elapsed() when this window opened (downtime-free)
+    games_done = 0                 # cumulative games played over the run (checkpointed)
     # Window sums for the by-turn calibration (n/sq/hit per turn slot + per bucket).
     # The report row's critic_turn aggregates EVERY batch scored this window: one
     # batch's ~360 games are ~250 effective samples per turn cell (decisions within a
@@ -314,6 +320,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
             # Absent in pre-persistence checkpoints (resume tolerates that).
             "league": league.state_dict(),
             "scen_league": scen_league.state_dict() if scen_league is not None else None,
+            # open report window + run-wide game counter (absent in older checkpoints:
+            # resume then starts a fresh window, the old behaviour)
+            "window": _window_state(),
+            "games_done": games_done,
         }
 
     def _checkpoint(milestone: bool = False) -> None:
@@ -325,11 +335,65 @@ def train(cfg: Config, models: Models | None = None, log=print,
             ckpt.save_milestone(os.path.dirname(os.path.abspath(checkpoint_path)),
                                 done, payload, cfg.keep_last_checkpoints)
 
-    def emit(final: bool = False) -> None:
-        nonlocal frozen, frozen_it, win_iters, win_T, last_report, last_ckpt, report_n
-        now = time.perf_counter()
-        n = max(win_iters, 1)
-        mean = {k: acc[k] / n for k in KEYS}
+    def _window_state() -> dict:
+        """Every report-window accumulator, checkpointed with the weights so a crash
+        or restart CONTINUES the open window instead of discarding its games: the
+        report that finally closes it covers every iteration since the previous one
+        (sum of report `iters` == `it`, sum of `games` == `games_done`)."""
+        return copy.deepcopy({
+            "acc": acc, "acc_n": acc_n, "win_iters": win_iters, "win_T": win_T,
+            "win_elapsed": total_elapsed() - win_start_elapsed,
+            "calib_turn": calib_turn, "calib_bucket": calib_bucket, "jwin": jwin,
+            "scen_win": scen_win, "gwin": gwin, "opp_mix": opp_mix, "awin": awin,
+            "scen_mix": scen_mix})
+
+    def _load_window_state(w: dict) -> None:
+        nonlocal win_iters, win_T, win_start_elapsed
+        for name, dst in (("acc", acc), ("acc_n", acc_n), ("gwin", gwin),
+                          ("opp_mix", opp_mix), ("awin", awin), ("jwin", jwin)):
+            for k, v in w[name].items():
+                if k in dst:
+                    dst[k] = v
+        calib_turn[:] = w["calib_turn"]
+        for k, v in w["calib_bucket"].items():
+            calib_bucket[k][:] = v
+        scen_win.clear()
+        scen_win.update(w["scen_win"])
+        scen_mix.clear()
+        scen_mix.update(w["scen_mix"])
+        win_iters, win_T = int(w["win_iters"]), int(w["win_T"])
+        win_start_elapsed = total_elapsed() - float(w["win_elapsed"])
+
+    def _reset_window() -> None:
+        nonlocal win_iters, win_T, win_start_elapsed
+        for k in KEYS:
+            acc[k] = 0.0
+            acc_n[k] = 0
+        win_iters = win_T = 0
+        win_start_elapsed = total_elapsed()
+        calib_turn[:] = 0.0
+        for v in calib_bucket.values():
+            v[:] = 0.0
+        for k in OPP_CATS:
+            opp_mix[k] = 0
+        for k in AWIN_KINDS:
+            awin[k] = [0, 0]
+        for k in GW_KEYS:
+            gwin[k] = 0.0
+        scen_mix.clear()
+        scen_win.clear()
+        jwin["n"] = 0
+        jwin["sum"] = 0.0
+        jwin["hist"][:] = 0.0
+
+    def emit(final: bool = False, roll: bool = True) -> None:
+        """Close the report window: log + stats row over EVERY iteration since the
+        last report, then reset the accumulators. `roll=False` is the shutdown flush
+        (a stop must not drop the open window): no inline panel, the frozen anchor
+        and league stay as they are, and the caller writes the checkpoint."""
+        nonlocal frozen, frozen_it, last_report, last_ckpt, report_n
+        nan = float("nan")
+        mean = {k: (acc[k] / acc_n[k]) if acc_n[k] else nan for k in KEYS}
         t0 = time.perf_counter()
         # Win-rate panel: single-threaded and slow, so it BLOCKS this loop. With
         # report_winrate_games<=0 it is skipped entirely -- the long-running service runs
@@ -338,7 +402,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         wr = (panel_winrates(m, frozen=frozen, n_games=cfg.report_winrate_games,
                              max_decisions=cfg.max_decisions,
                              text_change_mode=cfg.text_change_mode)
-              if cfg.report_winrate_games > 0 else None)
+              if roll and cfg.report_winrate_games > 0 else None)
         est = dict(last_pre_est)                         # pre-update (held-out) calibration
         est.pop("_calib_sums", None)
         est.pop("_jump_sums", None)
@@ -348,19 +412,19 @@ def train(cfg: Config, models: Models | None = None, log=print,
         j_mean = (win_jump or est).get("critic_jump_mean", float("nan"))
         j_p90 = (win_jump or est).get("critic_jump_p90", float("nan"))
         j_n = (win_jump or est).get("critic_jump_n")
-        # Window aggregate kept as a SEPARATE field (critic_turn_win): critic_turn and
-        # the bucket keys stay last-batch (the streaky, per-360-game read Joseph wants
-        # on the graph); the ~50k-game window arrays ride alongside for the rigorous view.
-        # The HEADLINE critic_acc/critic_brier switched to the window fold 2026-08-29
-        # (last-batch effective n is ~games, not decisions -> +-2pp flicker); the
-        # last-batch values keep riding as critic_acc_batch/critic_brier_batch.
+        # Window aggregate: the headline acc/brier, the per-turn bucket keys and
+        # critic_turn_win fold every batch scored this window. critic_turn alone
+        # stays last-batch (the streaky per-batch read for the by-turn graph), with
+        # critic_acc_batch/critic_brier_batch as its headline companions.
         win_cal = (calib_from_sums(calib_turn, calib_bucket)
                    if calib_turn[0].sum() > 0 else None)
         c_acc = (win_cal or est).get("critic_acc", float("nan"))
         c_brier = (win_cal or est).get("critic_brier", float("nan"))
+        cal = win_cal or est
         eval_s = time.perf_counter() - t0
-        dt_h = max(now - last_report, 1e-9) / 3600.0
-        nan = float("nan")
+        # window hours from the downtime-free elapsed clock: a window continued across
+        # a restart (see _window_state) must not count the outage as training time
+        dt_h = max(total_elapsed() - win_start_elapsed, 1e-9) / 3600.0
         tag = "final" if final else f"{total_elapsed() / 3600.0:.2f}h"
         wr_str = (
             f" | WR frozen@{frozen_it}={wr.get('frozen', nan):.2f} "
@@ -410,8 +474,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
         book_frac = (gwin["book_s"] / wall) if wall > 0 else nan
         # ratio of the window MEANS (per-iteration g2 is a difference of two noisy
         # estimates and can hit zero/negative -> inf; the means are well-behaved)
-        _g2 = acc["gns_g2"] / max(win_iters, 1)
-        gns_b = (acc["gns_tr_sigma"] / max(win_iters, 1)) / _g2 if _g2 > 0 else nan
+        _g2 = mean["gns_g2"]
+        gns_b = mean["gns_tr_sigma"] / _g2 if _g2 > 0 else nan
         wt = pcol.pop_timing() if pcol is not None else {}
         stackprof.report(log)
         game_str = (
@@ -421,7 +485,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             f"seat_p1={seat_p1:.2f} play={play_wr:.2f} fdec={fdec:.2f} | wall collect={collect_frac:.2f} book={book_frac:.2f} gns_b={gns_b:.0f}"
             + (f" worker gap/play={wt['worker_gap_s']:.2f}/{wt['worker_play_s']:.2f}s" if wt else "")
         )
-        by_turn = "/".join(f"{est.get(f'critic_brier_{lbl}', nan):.2f}"
+        by_turn = "/".join(f"{cal.get(f'critic_brier_{lbl}', nan):.2f}"
                            for lbl, _lo, _hi in TURN_BUCKETS)
         calib_str = (
             f"calib critic(acc={c_acc:.2f},brier={c_brier:.2f}) "
@@ -448,6 +512,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
             # live only in the "evals" array.
             rec = {
                 "it": done, "elapsed_h": total_elapsed() / 3600.0, "wall_time": time.time(),
+                # cumulative games over the run: sum(report games) must equal the last
+                # row's games_done (fishrl.eval.coverage checks this) -- no window dropped
+                "games_done": games_done,
+                **({"partial": True} if not roll else {}),   # shutdown flush, not cadence
                 # Which machine trained this window: after a relay handoff the merged
                 # stats interleave hosts, and per-device throughput (the dashboard's
                 # last-1k it/h) needs to segment on this rather than guess.
@@ -472,8 +540,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 "critic_acc_batch": est.get("critic_acc"),
                 "critic_brier_batch": est.get("critic_brier"),
                 "deckout_aux_loss": mean.get("deckout_aux_loss"),
-                # per-turn calibration buckets (pre-update, same forward)
-                **{k: est.get(k) for lbl, _lo, _hi in TURN_BUCKETS
+                # per-turn calibration buckets (pre-update, window-pooled)
+                **{k: cal.get(k) for lbl, _lo, _hi in TURN_BUCKETS
                    for k in (f"critic_brier_{lbl}", f"critic_acc_{lbl}", f"critic_n_{lbl}")},
                 "critic_turn": est.get("critic_turn"),
                 "critic_turn_win": (win_cal or {}).get("critic_turn"),
@@ -500,8 +568,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 "collect_frac": collect_frac, "book_s": gwin["book_s"], "book_frac": book_frac,
                 # gradient noise scale (actor, epoch-0 minibatch grads): critical batch in
                 # decisions; compare with T/iter to read the games/iter slack
-                "gns_b": gns_b, "gns_tr_sigma": acc["gns_tr_sigma"] / max(win_iters, 1),
-                "gns_g2": acc["gns_g2"] / max(win_iters, 1),
+                "gns_b": gns_b, "gns_tr_sigma": mean["gns_tr_sigma"],
+                "gns_g2": mean["gns_g2"], "gns_n": acc_n["gns_g2"],
                 **wt,
                 # Window composition as shares of ALL games incl. scenario-seeded ones, so the
                 # league slices + opp_scenario partition the window (~sum to 1) and the website's
@@ -612,23 +680,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 mode_str = (f" | selfplay {sg / max(sg + ssg, 1):.2f} "
                             f"wr self={w_self:.2f}({sg}) script={w_scr:.2f}({ssg})")
             log(f"[scenario it={done}] games={scen_total} ({counts}) | wr {wrs}" + mode_str)
-        for k in KEYS:
-            acc[k] = 0.0
-        win_iters = win_T = 0
-        calib_turn[:] = 0.0
-        for v in calib_bucket.values():
-            v[:] = 0.0
-        for k in OPP_CATS:
-            opp_mix[k] = 0
-        for k in AWIN_KINDS:
-            awin[k] = [0, 0]
-        for k in GW_KEYS:
-            gwin[k] = 0.0
-        scen_mix.clear()
-        scen_win.clear()
-        jwin["n"] = 0
-        jwin["sum"] = 0.0
-        jwin["hist"][:] = 0.0
+        _reset_window()
+        last_report = time.perf_counter()
+        if not roll:
+            return
         frozen = _snapshot(m)            # roll the anchor forward to the current policy
         # Past-self snapshot every league_every-th report: spacing widens the ring's
         # time horizon (8 x every-8th at a 15-min cadence spans ~16h instead of ~2h),
@@ -638,7 +693,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
         if report_n % max(1, int(getattr(cfg, "league_every", 1))) == 0:
             league.add_snapshot(m, done)  # add this report's policy as a past-self member
         frozen_it = done
-        last_report = time.perf_counter()
         _checkpoint(milestone=True)      # report-time save carries a numbered milestone
         last_ckpt = time.perf_counter()
 
@@ -735,6 +789,11 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 # matching scenario members of the MAIN league (matched by name), so
                 # switching modes doesn't reset curriculum difficulty.
                 league.load_state_dict(payload["scen_league"])
+            games_done = int(payload.get("games_done", 0))
+            if payload.get("window"):
+                _load_window_state(payload["window"])
+            else:
+                win_start_elapsed = total_elapsed()
             n_selves = len(league.selves)
             log(f"[resume] from {resume_path} at it={done} (elapsed {elapsed_offset / 3600.0:.2f}h, "
                 f"league selves={n_selves})")
@@ -742,6 +801,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             w = warmup(m.critic, cfg, seed=cfg.seed)
             log(f"[warmup] {w}")
             frozen = _snapshot(m)
+            win_start_elapsed = total_elapsed()         # the window opens after warmup
 
         def _env():
             from fishrl.env.aec_env import FishAEC
@@ -811,8 +871,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     metas.append(("carve_scen", smember, sseed))   # seed, not seat (see pool_scen)
             return specs, metas
 
+        win_carry = total_elapsed() - win_start_elapsed   # restored window's elapsed so far
         run_start = time.perf_counter()         # exclude warmup/resume setup from elapsed
         last_report = last_ckpt = run_start
+        win_start_elapsed = total_elapsed() - win_carry
 
         while cfg.iters <= 0 or done < cfg.iters:
             if max_seconds is not None and total_elapsed() > max_seconds:
@@ -974,6 +1036,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             sw = scen_win.setdefault(member.name, [0, 0])
                             sw[0] += gbuf.games[-1] == "p1"
                             sw[1] += 1
+                            mk = "scen_self" if selfplay_mode(oseed) else "scen_scr"
+                            gwin[mk + "_g"] += 1
+                            gwin[mk + "_w"] += gbuf.games[-1] == "p1"
                         buf.merge(gbuf)
                         continue
                     opp_mix["pastself" if member.kind == "self" else member.kind] += 1
@@ -1031,6 +1096,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             # Window game telemetry from the merged buffer: how games ended (buf.meta),
             # forced-decision dilution (1-legal-action steps), collect wall-clock.
             gwin["games"] += len(buf.games)
+            games_done += len(buf.games)
             for w, gm in zip(buf.games, buf.meta):
                 if gm["truncated"]:
                     gwin["trunc"] += 1
@@ -1081,8 +1147,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
             iter_update_s = time.perf_counter() - t_update
             gwin["update_s"] += iter_update_s
             for k in KEYS:
-                v = ppo_stats.get(k, 0.0)
-                acc[k] += v if math.isfinite(v) else 0.0
+                v = ppo_stats.get(k, float("nan"))
+                if math.isfinite(v):
+                    acc[k] += v
+                    acc_n[k] += 1
             win_iters += 1
             win_T += n_buf
             done += 1
@@ -1130,6 +1198,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 emit()
         _flush_ticks()                                   # whatever is buffered, out to disk
         if stop["v"]:                                    # signal: cheap save, skip eval
+            if win_iters > 0:
+                emit(final=True, roll=False)             # never drop the open window
             _checkpoint()
             log(f"[stop] signal received; checkpointed at it={done}")
         elif win_iters > 0:                              # cap/budget reached: final report

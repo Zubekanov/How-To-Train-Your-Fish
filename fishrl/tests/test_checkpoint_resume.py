@@ -217,11 +217,70 @@ def test_report_row_by_turn_calibration(tmp_path):
     rec = data["reports"][-1]
     assert rec["iters"] == 3
     ct, ctw = rec["critic_turn"], rec["critic_turn_win"]
-    # per-batch: bucket keys came off the SAME batch (turn-0 rows pool in slots only)
+    # bucket keys are window-pooled like critic_turn_win (turn-0 rows pool in slots only)
     bucket_n = sum(rec[f"critic_n_{lbl}"] for lbl in ("t1_10", "t11_20", "t21_30", "t31p"))
-    assert sum(ct["n"]) > 0 and bucket_n <= sum(ct["n"])
+    assert sum(ct["n"]) > 0 and sum(ct["n"]) <= sum(ctw["n"]) and bucket_n <= sum(ctw["n"])
+    assert rec["critic_calib_n"] == sum(ctw["n"])
     # window series covers the per-batch one and never loses rows
     assert sum(ctw["n"]) >= sum(ct["n"])
     for arr in (ct, ctw):
         assert all((b is None) == (n == 0) for n, b in zip(arr["n"], arr["brier"]))
         assert all(b is None or 0.0 <= b <= 1.0 for b in arr["brier"])
+
+
+@slow
+def test_report_windows_tile_every_iteration_across_restarts(tmp_path):
+    """No game goes unreported: the checkpoint carries the open report window, so a
+    run resumed after a crash continues it (the closing report covers the carried
+    iterations too), and the rows tile the iteration axis with games summing to the
+    cumulative games_done."""
+    import json
+
+    from fishrl.eval.coverage import audit
+    from fishrl.train import stats as stats_io
+
+    latest = ckpt.latest_path(str(tmp_path))
+    cfg = _cfg(iters=2, seed=5, games_per_iter=2, report_winrate_games=0)
+    train(cfg, build_models(cfg), checkpoint_path=latest)
+    p = ckpt.load_checkpoint(latest)
+    assert p["games_done"] == 4 and p["window"]["win_iters"] == 0   # flushed by final emit
+
+    # a crash mid-window: the checkpoint carries the open window, resume continues it
+    p["window"]["win_iters"], p["window"]["gwin"]["games"] = 1, 2.0
+    p["window"]["win_T"] = 5
+    p["done"], p["games_done"] = 3, 6
+    ckpt.save_checkpoint(latest, p)
+    cfg2 = _cfg(iters=5, seed=5, games_per_iter=2, report_winrate_games=0)
+    train(cfg2, build_models(cfg2), resume_path=latest, checkpoint_path=latest)
+    with open(stats_io.stats_path(str(tmp_path))) as f:
+        data = json.load(f)
+    a = audit(data)
+    assert a["gap_iters"] == 0 and not a["overlaps"]
+    assert [r["iters"] for r in data["reports"]] == [2, 3]   # 1 carried + 2 new
+    assert a["games_done"] == a["games_summed"] == 10
+
+
+@slow
+def test_stop_flushes_the_open_window_as_a_partial_report(tmp_path):
+    """A STOP/signal shutdown mid-window writes the window as a `partial` report
+    (it used to checkpoint and drop it), and the saved window is then empty so a
+    resume does not count those iterations twice."""
+    import json
+
+    from fishrl.train import stats as stats_io
+
+    latest = ckpt.latest_path(str(tmp_path))
+    stop = tmp_path / "STOP"
+
+    def log(line):                       # archive at it=2 -> drop STOP mid-window
+        if line.startswith("[archive]"):
+            stop.write_text("")
+
+    cfg = _cfg(iters=10, seed=5, report_winrate_games=0, archive_every_iters=2)
+    train(cfg, build_models(cfg), log=log, checkpoint_path=latest)
+    with open(stats_io.stats_path(str(tmp_path))) as f:
+        rows = json.load(f)["reports"]
+    assert len(rows) == 1 and rows[0]["partial"] is True
+    assert rows[0]["it"] == 2 and rows[0]["iters"] == 2 and rows[0]["games_done"] == 2
+    p = ckpt.load_checkpoint(latest)
+    assert p["done"] == 2 and p["window"]["win_iters"] == 0

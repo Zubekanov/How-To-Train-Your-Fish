@@ -151,8 +151,8 @@ def test_find_harvest_sums_every_unconsumed_window():
     now = 1_000_000.0
     a = {"it": 40, "wall_time": now - 300, "wr_train": {"heuristic": [1, 2]}}
     b = {"it": 42, "wall_time": now - 60, "wr_train": {"heuristic": [3, 5], "random": [1, 1]}}
-    wr, it = find_harvest({"reports": [a, b], "evals": []}, 7200, now)
-    assert it == 42                                   # new high-water mark
+    wr, it, skipped = find_harvest({"reports": [a, b], "evals": []}, 7200, now)
+    assert it == 42 and skipped is None               # new high-water mark
     assert wr["heuristic"] == [4, 7]                  # 1+3 wins of 2+5 games (both windows)
     assert wr["random"] == [1, 1]
 
@@ -164,21 +164,25 @@ def test_find_harvest_guards():
                           "attacker": [0, 1], "random": [1, 1]}}
     old = {"it": 30, "wall_time": now - 9_999, "wr_train": {"heuristic": [9, 9]}}
 
-    # a stale row is skipped, the usable one is still harvested
-    wr, it = find_harvest({"reports": [old, fresh], "evals": []}, 7200, now)
+    # a stale row is kept out of the estimate but reported as skipped, so its games
+    # stay in the accounting (produced = consumed + skipped + pending)
+    wr, it, skipped = find_harvest({"reports": [old, fresh], "evals": []}, 7200, now)
     assert it == 42 and wr["heuristic"] == [1, 2]     # `old` excluded by max_age
+    assert skipped == {"heuristic": [9, 9]}
     # no wr_train rows at all (pre-harvest trainer) -> no harvest
-    assert find_harvest({"reports": [{"it": 1}], "evals": []}, 7200, now) == (None, None)
-    # every row too old (stalled trainer) -> no harvest
-    assert find_harvest({"reports": [old], "evals": []}, 7200, now) == (None, None)
+    assert find_harvest({"reports": [{"it": 1}], "evals": []}, 7200, now) == (None, None, None)
+    # every row too old (stalled trainer) -> no harvest, but the mark covers the
+    # skipped rows so they are recorded once and never re-skipped
+    assert find_harvest({"reports": [old], "evals": []}, 7200, now) == (
+        None, 30, {"heuristic": [9, 9]})
     # at/below the high-water mark -> no harvest (a window is never double-counted)
     stats = {"reports": [fresh], "evals": [{"it": 50, "harvest_from": 42}]}
-    assert find_harvest(stats, 7200, now) == (None, None)
+    assert find_harvest(stats, 7200, now) == (None, None, None)
     # the mark only blocks what it covers: a LATER report is still harvested
     later = {"it": 43, "wall_time": now - 30, "wr_train": {"heuristic": [2, 3]}}
     stats = {"reports": [fresh, later], "evals": [{"it": 50, "harvest_from": 42}]}
-    wr, it = find_harvest(stats, 7200, now)
-    assert it == 43 and wr["heuristic"] == [2, 3]
+    wr, it, skipped = find_harvest(stats, 7200, now)
+    assert it == 43 and wr["heuristic"] == [2, 3] and skipped is None
 
 
 def test_harvest_counting_convention():

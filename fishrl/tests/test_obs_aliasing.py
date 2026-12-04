@@ -250,6 +250,40 @@ def test_identical_dandans_are_told_apart_by_targeting(g):
     assert len(targeted) == 1
 
 
+# ── candidates already on the table ──────────────────────────────────────────
+def _occupied(rows) -> int:
+    return int(((rows[:, E.F_UNK] + rows[:, E.F_KNOWN]) > 0).sum())
+
+
+@pytest.mark.parametrize("critic", [False, True])
+def test_graveyard_candidates_are_not_packed_twice(g, critic):
+    """A Mystic Sanctuary choice names graveyard cards: each keeps ONE token, labelled
+    graveyard and flagged as a candidate, and the decision adds no tokens at all."""
+    from fishrl.forgetful_fish.state import PendingDecision
+    spells = ("Brainstorm", "Ponder", "Predict", "Memory Lapse",
+              "Accumulated Knowledge", "Mystical Tutor")
+    gy = [_take(g, n) for n in spells]
+    g.graveyard.extend(gy)
+    src = _to_bf(g, "Mystic Sanctuary", "p1")
+    enc = (lambda: E.encode_critic(g)) if critic else (lambda: E.encode_observation(g, "p1"))
+    before = _occupied(_rows(enc()))
+    g.pending = PendingDecision(type="choose_graveyard", player="p1", context={
+        "eligible": list(gy), "may": True, "resolving": src})
+    vec = enc()
+    rows = _rows(vec)
+    assert _occupied(rows) == before
+    zone = lambda r, z: rows[r, E.F_ZONE + E.ZONE_INDEX[z]]
+    gy_tokens = [r for r in range(E.T_CARD) if zone(r, "graveyard")]
+    assert len(gy_tokens) == len(g.graveyard)
+    assert not any(zone(r, "cand") for r in range(E.T_CARD))
+    flagged = [r for r in gy_tokens if _field(rows[r], "cand_single")[0]]
+    assert len(flagged) == len(gy)
+    if not critic:                            # the pointer lands on those same tokens
+        idx = vec[E.OBS_INDEX:E.OBS_INDEX + E.INDEX_DIM]
+        s0 = E.INDEX_FIELDS["single"][0]
+        assert sorted(int(idx[s0 + k]) for k in range(len(gy))) == sorted(flagged)
+
+
 # ── visibility ────────────────────────────────────────────────────────────────
 def test_opponent_hand_identity_does_not_leak(g):
     """Swapping the identities of the opponent's unseen hand cards leaves the actor

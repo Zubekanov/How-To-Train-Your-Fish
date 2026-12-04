@@ -368,6 +368,23 @@ class _Packer:
         self.n = base + k
         return base
 
+    def adopt(self, name: str, iids: list) -> list:
+        """Cards of zone `name` that already hold a candidate token (candidates are
+        packed first so they can never be starved) keep that token and take the
+        zone's label; returns the rest, still to be packed. Without this a
+        Mystic Sanctuary target would be packed twice, once as a candidate and
+        once as a graveyard card."""
+        cand, z = F_ZONE + ZONE_INDEX["cand"], F_ZONE + ZONE_INDEX[name]
+        rest = []
+        for iid in iids:
+            r = self.where.get(iid)
+            if r is not None and self.rows[r, cand]:
+                self.rows[r, cand] = 0.0
+                self.rows[r, z] = 1.0
+            else:
+                rest.append(iid)
+        return rest
+
     def extra(self, obj) -> int:
         """One candidate token (an off-table card or a trigger); -1 when full."""
         if self.n >= T_CARD:
@@ -426,8 +443,9 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
         index[:] = -1.0
     cand_rows = _candidates(g, pend, pk, index) if pend_visible else []
 
-    pk.zone("exile", list(g.exile), [obj[i] for i in g.exile])
-    gy = graveyard_order(list(g.graveyard), max(T_CARD - pk.n, 0),
+    ex = pk.adopt("exile", list(g.exile))
+    pk.zone("exile", ex, [obj[i] for i in ex])
+    gy = graveyard_order(pk.adopt("graveyard", list(g.graveyard)), max(T_CARD - pk.n, 0),
                          lambda i: obj[i].name, lambda i: obj[i].type_line)
     pk.zone("graveyard", gy, [obj[i] for i in gy])
 

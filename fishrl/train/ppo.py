@@ -82,18 +82,21 @@ def _consistency_pairs(batch, dev):
 def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float,
                it: int = 0) -> dict:
     dev = device_of(actor)
-    rng = np.random.default_rng(it)
+    # minibatch permutations are drawn on the device: a per-minibatch index copied
+    # up from pageable host memory blocks the host until the GPU queue drains
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(it)
     zero = torch.zeros((), device=dev)
 
     # ---- actor: choice rows only --------------------------------------------------
     choice = np.flatnonzero(batch["has_choice"].numpy())
     Ma = len(choice)
     sel = torch.from_numpy(choice)
-    xa = batch["x_act"][sel].to(dev, non_blocking=True)
-    ma = batch["mask"][sel].to(dev, non_blocking=True)
-    act = batch["action"][sel].to(dev, non_blocking=True)
-    old = batch["old_logp"][sel].to(dev, non_blocking=True)
-    adv = batch["adv"][sel].to(dev, non_blocking=True)
+
+    def rows(name):                      # index each column on its own device
+        col = batch[name]
+        return col[sel.to(col.device)].to(dev, non_blocking=True)
+    xa, ma, act, old, adv = (rows(k) for k in ("x_act", "mask", "action", "old_logp", "adv"))
     log_probs = _fn(actor, "log_probs", cfg)
     params_a = [p for p in actor.parameters() if p.requires_grad]
     probe = cfg.gns_every > 0 and it % cfg.gns_every == 0
@@ -101,11 +104,10 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     g_n = 0
     acc_a = None
     n_a = 0
-    idx = np.arange(Ma)
     for epoch in range(cfg.ppo_epochs):
-        rng.shuffle(idx)
+        perm = torch.randperm(Ma, device=dev, generator=gen)
         for s in range(0, Ma, cfg.minibatch):
-            mb = torch.from_numpy(idx[s:s + cfg.minibatch]).to(dev)
+            mb = perm[s:s + cfg.minibatch]
             with _autocast(cfg, dev):
                 logp_all = log_probs(xa[mb], ma[mb])
             ploss, ent, kl, cf = ppo_actor_loss(logp_all, act[mb], old[mb], adv[mb], cfg.clip)
@@ -145,16 +147,15 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     params_c = [p for p in critic.parameters() if p.requires_grad]
     acc_c = None
     n_c = 0
-    idx = np.arange(M)
     n_mb = max(1, -(-M // cfg.minibatch))
     for _epoch in range(cfg.critic_epochs):
-        rng.shuffle(idx)
+        perm = torch.randperm(M, device=dev, generator=gen)
         # consistency pairs ride along in fixed-size chunks of their own shuffle, one
         # chunk per minibatch: static shapes, no per-minibatch host sync
-        pperm = torch.randperm(n_pairs, device=dev) if n_pairs else None
+        pperm = torch.randperm(n_pairs, device=dev, generator=gen) if n_pairs else None
         chunk = -(-n_pairs // n_mb) if n_pairs else 0
         for j, s in enumerate(range(0, M, cfg.minibatch)):
-            mb = torch.from_numpy(idx[s:s + cfg.minibatch]).to(dev)
+            mb = perm[s:s + cfg.minibatch]
             with _autocast(cfg, dev):
                 logit, aux_logit = fwd(crit[mb])
             logit, aux_logit = logit.float(), aux_logit.float()

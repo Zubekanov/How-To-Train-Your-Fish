@@ -119,8 +119,8 @@ class Backbone(nn.Module):
 
     N_REL = 4             # stack->target, target->stack, blocker->attacker, attacker->blocker
 
-    def __init__(self, globals_dim: int, d: int = 128, layers: int = 2, heads: int = 4,
-                 ctx_dim: int = 512):
+    def __init__(self, globals_dim: int, d: int = 128, layers: int = 3, heads: int = 4,
+                 ctx_dim: int = 256):
         super().__init__()
         self.globals_dim = globals_dim
         self.d, self.heads = d, heads

@@ -93,7 +93,7 @@ forwards on the GPU (CUDA graphs, bf16), and the PPO update runs there too.
 
 ```bash
 python -m fishrl.train --iters 200                           # bounded run
-python -m fishrl.train --gpu --collect-workers 16 --infer-server --tf-layers 2
+python -m fishrl.train --gpu --collect-workers 16 --infer-server --compile
 python -m fishrl.eval.smoke --gpu                            # short demo + metrics
 ```
 

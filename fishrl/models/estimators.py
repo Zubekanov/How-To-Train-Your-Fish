@@ -24,7 +24,7 @@ from fishrl.obs import encoder as E
 
 
 class Critic(nn.Module):
-    def __init__(self, d: int = 128, layers: int = 2, heads: int = 4, ctx_dim: int = 512,
+    def __init__(self, d: int = 128, layers: int = 3, heads: int = 4, ctx_dim: int = 256,
                  hidden: tuple = (512, 256)):
         super().__init__()
         self.backbone = Backbone(E.CRITIC_G, d=d, layers=layers, heads=heads, ctx_dim=ctx_dim)

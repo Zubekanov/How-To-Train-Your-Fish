@@ -211,9 +211,11 @@ class Config:
 
     # model (actor and critic share the architecture, not the weights)
     d_model: int = 128          # card-token width
-    tf_layers: int = 2          # transformer blocks over the card tokens (0 = none)
+    tf_layers: int = 3          # transformer blocks over the card tokens (0 = none)
     tf_heads: int = 4
-    ctx_dim: int = 512          # context vector width (per-zone pools + [CLS] + globals)
+    ctx_dim: int = 256          # context vector width (per-zone pools + [CLS] + globals)
+    # 3 x 256 costs what 2 x 512 did end to end (DESIGN 6.6): one more transformer
+    # layer paid for by a narrower post-pooling MLP
     critic_hidden: tuple = (512, 256)
 
     # status reporting: train() consolidates per-iter logs into ONE status line emitted

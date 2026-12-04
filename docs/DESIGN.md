@@ -1227,7 +1227,8 @@ End-to-end iterations per hour on the training PC (Linux, 16 collector workers, 
 collection, RTX 3060 12 GB), real `deploy/train.args` regime, fresh nets, league
 pre-filled with 8 frozen past-selves so the full opponent mix (self, past-selves
 on CPU, heuristic ladder, scenarios) is live from iteration 1. 40 iterations,
-first 10 discarded, 29 timed. v4 rows use the default d=128, 4 heads, ctx 512.
+first 10 discarded, 29 timed. v4 rows use d=128, 4 heads, ctx 512 (the default
+until the depth/width table below moved it to 3 layers, ctx 256).
 
 | rung | it/h | s/iter | update s/iter | trainer waits on collect | worker gap/play (s) |
 |---|---|---|---|---|---|

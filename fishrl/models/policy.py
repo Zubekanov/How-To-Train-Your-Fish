@@ -86,7 +86,7 @@ def _gather(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
 
 
 class MaskedActor(nn.Module):
-    def __init__(self, d: int = 128, layers: int = 2, heads: int = 4, ctx_dim: int = 512):
+    def __init__(self, d: int = 128, layers: int = 3, heads: int = 4, ctx_dim: int = 256):
         super().__init__()
         self.backbone = Backbone(E.ACTOR_G, d=d, layers=layers, heads=heads, ctx_dim=ctx_dim)
         self.global_head = nn.Linear(ctx_dim, N_GLOBAL)

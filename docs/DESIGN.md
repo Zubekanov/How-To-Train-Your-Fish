@@ -286,6 +286,22 @@ Win-rates are tracked as an EMA over decided games (`wr_ema=0.1`, prior 0.5).
 | `heuristic_1_2` | testbench line frozen at release, plays deckout — **pool only** |
 | `heuristic_1_3` | current testbench mainline (evaluator off; ~83% vs v1.0 in the testbench arena) — **pool only** |
 
+Three more engine profiles exist for duels and scenarios but are not pool anchors yet
+(`SCRIPTED_KINDS` and the training report's per-opponent counts do not list them):
+`heuristic_1_3_1` (islandless: never plays an Island, wins by decking), `heuristic_1_3_2`
+(islandless unless opening an Island pays; v1.3 combat once both seats have one) and
+`heuristic_1_4` (v1.3 with decision trees distilled from best.pt, and v1.3.1-style control
+against an islandless opponent). In paired duels over 10,000 games (`fishrl.eval.heuristic_duel`),
+each candidate's win rate:
+
+| Candidate vs opponent | Candidate win rate |
+|---|---|
+| v1.3.1 vs v1.3 | 82.0% |
+| v1.3.2 vs v1.3 | 69.8% (50.8% with `--islands`) |
+| v1.4 vs v1.3 | 68.5% (67.7% with `--islands`) |
+| v1.4 vs v1.3.2 | 66.8% |
+| v1.4 vs v1.3.1 | 65.5% |
+
 The versioning discipline matters: **only v1.0 is ever the eval anchor**, so the headline
 vs-heuristic curve remains comparable across the entire run even as better opponents enter the
 pool (`pfsp.py:36-38`).

@@ -1,14 +1,15 @@
 """Heuristic versions behind separate engine profiles: "heuristic" (v1.0 —
 the run's long-standing opponent, eval anchor, scenario bot), "heuristic_1_1"
 and "heuristic_1_2" (testbench lines frozen at their releases) and
-"heuristic_1_3" (the current testbench mainline) — the versioned ones PFSP
+"heuristic_1_3" (the testbench mainline), "heuristic_1_3_1" and
+"heuristic_1_3_2" (islandless) and "heuristic_1_4" — the versioned ones PFSP
 pool opponents only. The dispatch must route each profile to its own module,
 and every versioned bot must play clean full games under THIS repo's engine."""
 from __future__ import annotations
 
 import numpy as np
 
-from fishrl.forgetful_fish import ai, ai_v1_1, ai_v1_2, ai_v1_3
+from fishrl.forgetful_fish import ai, ai_v1_1, ai_v1_2, ai_v1_3, ai_v1_3_1, ai_v1_3_2, ai_v1_4
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.opponents.heuristic import HeuristicMatch
@@ -16,7 +17,8 @@ from fishrl.train.config import Config
 from fishrl.train.pfsp import PFSPLeague
 
 VERSIONED = {"heuristic_1_1": ai_v1_1, "heuristic_1_2": ai_v1_2,
-             "heuristic_1_3": ai_v1_3}
+             "heuristic_1_3": ai_v1_3, "heuristic_1_3_1": ai_v1_3_1,
+             "heuristic_1_3_2": ai_v1_3_2, "heuristic_1_4": ai_v1_4}
 
 
 def test_engine_dispatch_routes_profiles_to_modules():

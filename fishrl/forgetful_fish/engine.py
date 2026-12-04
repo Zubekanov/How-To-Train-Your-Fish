@@ -30,10 +30,14 @@ _OPENING_HAND = 7
 
 # Heuristic AI versions, keyed by ai_profile. "heuristic" is v1.0 (the RL run's
 # long-standing opponent/eval anchor); "heuristic_1_1" and "heuristic_1_2" are
-# testbench lines frozen at their releases; "heuristic_1_3" is the current
-# testbench mainline (evaluator off). Each is exposed as a SEPARATE profile so
-# it can join the PFSP pool without moving the training baseline.
-_HEURISTIC_PROFILES = ("heuristic", "heuristic_1_1", "heuristic_1_2", "heuristic_1_3")
+# testbench lines frozen at their releases; "heuristic_1_3" is the testbench
+# mainline (evaluator off). "heuristic_1_3_1" and "heuristic_1_3_2" are the
+# islandless lines (deckout control; v1.3.2 opens Islands when that pays) and
+# "heuristic_1_4" is v1.3 with distilled decision trees. Each is exposed as a
+# SEPARATE profile so it can join the PFSP pool without moving the training
+# baseline.
+_HEURISTIC_PROFILES = ("heuristic", "heuristic_1_1", "heuristic_1_2", "heuristic_1_3",
+                       "heuristic_1_3_1", "heuristic_1_3_2", "heuristic_1_4")
 
 
 def _ai_mod(g: "GameState" = None, pid: str = None):
@@ -52,6 +56,15 @@ def _ai_mod(g: "GameState" = None, pid: str = None):
         if profile == "heuristic_1_3":
             from fishrl.forgetful_fish import ai_v1_3
             return ai_v1_3
+        if profile == "heuristic_1_3_1":
+            from fishrl.forgetful_fish import ai_v1_3_1
+            return ai_v1_3_1
+        if profile == "heuristic_1_3_2":
+            from fishrl.forgetful_fish import ai_v1_3_2
+            return ai_v1_3_2
+        if profile == "heuristic_1_4":
+            from fishrl.forgetful_fish import ai_v1_4
+            return ai_v1_4
     from fishrl.forgetful_fish import ai
     return ai
 

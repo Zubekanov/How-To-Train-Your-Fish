@@ -92,3 +92,43 @@ def test_registered_scenarios_keep_engine_seat_default():
     scn = get_scenario("response_window")
     g = scn.sample(np.random.default_rng(3))
     assert g.players["p2"].is_ai and g.players["p2"].ai_profile == "heuristic_1_3"
+
+
+def test_terminator_grades_only_the_scripted_matchup():
+    """known_threat ends the episode as a p1 win once the bot's turn has passed. With
+    both seats on the policy that verdict would grade p2 on p1's lesson, so the game
+    plays on to its natural result."""
+    scn = get_scenario("known_threat")
+
+    def passed_turn(frac):
+        set_scenario_selfplay(frac)
+        env = ScenarioEnv(scn, max_decisions=400)
+        env.reset(seed=5)
+        env.g.turn_number = env.scn_ctx["turn0"] + 2
+        env.g.active_player = "p1"
+        return env._terminal_override()
+
+    try:
+        assert passed_turn(0.0) == "p1"
+        assert passed_turn(1.0) is None
+    finally:
+        set_scenario_selfplay(0.0)
+
+
+def test_scenario_draw_is_a_decided_game():
+    class Drawn(FishWar):
+        engine_seat = None
+
+        def terminator(self, env):
+            return "draw"
+
+    scn = Drawn(); scn.pool_n = 6
+    env = ScenarioEnv(scn, max_decisions=400)
+    env.reset(seed=2)
+    assert env.winner is None and not env.truncated
+    assert all(env.terminations.values()) and not any(env.truncations.values())
+
+    capped = ScenarioEnv(FishWar(), max_decisions=0)
+    capped.scenario.pool_n = 6
+    capped.reset(seed=2)
+    assert capped.winner is None and capped.truncated

@@ -65,8 +65,10 @@ def test_constructed_scenario_resets_legally_and_ends_naturally(cls):
             assert g.players[s].life in LIFE_LEVELS
             assert _fish(g, s) == 0 or _islands(g, s) >= 1
             assert _islands(g, s) >= 1
+        ctx = (g.pending.context or {}) if g.pending else {}     # a spell mid-resolution
+        aside = len(ctx.get("revealed", ())) + (ctx.get("resolving") is not None)
         total = (sum(len(g.players[s].hand) + len(g.players[s].battlefield) for s in g.players)
-                 + len(g.library) + len(g.graveyard) + len(g.exile) + len(g.stack))
+                 + len(g.library) + len(g.graveyard) + len(g.exile) + len(g.stack) + aside)
         assert total == len(g.objects), "zone conservation"
         assert all(g.objects[i].name == UNDOING for i in g.exile), "exile holds only Undoings"
         _rollout(env, seed)
@@ -153,17 +155,21 @@ def test_samples_stay_inside_the_envelope_bands():
 
 def test_fof_split_starts_with_fof_on_the_stack_and_reaches_the_split():
     from fishrl.train.scenarios.constructed import FofSplit
-    env = ScenarioEnv(_small(FofSplit), max_decisions=2000)
+    scn = _small(FofSplit)
+    env = ScenarioEnv(scn, max_decisions=2000)
     for seed in range(6):
-        env.reset(seed=seed); g = env.g
+        g = scn.sample(np.random.default_rng(seed))
         assert g.active_player == "p2" and g.priority_player == "p1"
         assert len(g.stack) == 1 and g.stack[0].controller == "p2"
         assert g.objects[g.stack[0].source_instance_id].name == "Fact or Fiction"
         assert len(g.library) >= 5, "FoF must have a full top five to reveal"
-        # p1 passing resolves it (p2 already passed): the SPLIT lands on p1, and the
-        # revealed five are literally the top of the constructed library
+        # p1 passing resolves it (p2 already passed; with nothing to respond with the
+        # env passes for p1): the SPLIT lands on p1, and the revealed five are
+        # literally the top of the constructed library
         top5 = [c.instance_id for c in g.library[:5]]
-        E.pass_priority(g, "p1")
+        env.reset(seed=seed); g = env.g
+        if g.pending.type == "priority":
+            E.pass_priority(g, "p1")
         assert g.pending is not None and g.pending.type == "fof_split"
         assert g.pending.player == "p1"
         assert sorted(g.pending.context["revealed"]) == sorted(top5)

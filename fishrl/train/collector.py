@@ -227,11 +227,10 @@ def collect_vs_opponent(learner_actor, opponent, n_games, base_seed, critic=None
             else:                                          # "self": frozen past policy
                 action, _ = opp_act(obs)
             env.step(action)
-        # env.winner, NOT g.result: a scenario terminator records its verdict only
-        # on the env -- g.result stays "ongoing" and would mislabel a decided game.
+        # env.winner and env.truncated, not g.result: a scenario terminator records
+        # its verdict only on the env.
         winner = env.winner
-        _stamp_game(buf, start, winner,
-                    truncated=winner is None and env.g.result.get("status") == "ongoing",
+        _stamp_game(buf, start, winner, truncated=env.truncated,
                     deckout=_deckout_ended(env.g),
                     first=env.g.first_player, turns=int(env.g.turn_number))
     if critic is not None:
@@ -259,8 +258,7 @@ def collect_games(env, act_fn, n_games, base_seed, critic=None,
             buf.add(_step(agent, obs, action, logp, crit))
             env.step(action)
         winner = env.winner            # scenario terminator result, or engine winner
-        _stamp_game(buf, start, winner,
-                    truncated=winner is None and env.g.result.get("status") == "ongoing",
+        _stamp_game(buf, start, winner, truncated=env.truncated,
                     deckout=_deckout_ended(env.g),
                     first=env.g.first_player, turns=int(env.g.turn_number))
     if critic is not None:

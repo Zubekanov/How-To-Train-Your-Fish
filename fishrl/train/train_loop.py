@@ -149,9 +149,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
           max_seconds: float | None = None, resume_path: str | None = None,
           checkpoint_path: str | None = None) -> Models:
     """Run warmup + PPO self-play. If `max_seconds` is set, stop once that wall-clock
-    budget is spent (cfg.iters is then just an upper cap) -- this is how fixed-wall-
-    clock head-to-heads are run. The entropy schedule anneals over the budget (by
-    elapsed fraction) rather than over iters so it doesn't depend on the iter count.
+    budget (counted across restarts) is spent; cfg.iters is then just an upper cap. The
+    budget only decides when to stop: every schedule runs on the iteration counter.
 
     Durability (opt-in via the two path kwargs; both default None so existing callers are
     unaffected):
@@ -289,7 +288,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         from fishrl.train.scenarios import scenario_names
         league.add_scenarios(cfg, scenario_names())   # weight x scenario_boost
     run_start = last_report = last_ckpt = time.perf_counter()
-    report_n = 0                 # status reports emitted this PROCESS (league_every phase)
+    report_n = 0                 # status reports emitted this run (league_every phase)
 
     def total_elapsed() -> float:
         return elapsed_offset + (time.perf_counter() - run_start)
@@ -299,6 +298,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "format": ckpt.FORMAT,
             "config": _arch_record(cfg),
             "done": done, "elapsed": total_elapsed(), "frozen_it": frozen_it,
+            "report_n": report_n,
             "warmup_done": True,
             "models": _model_state(m), "frozen": _model_state(frozen),
             "optim": {"actor": opt_actor.state_dict(), "critic": opt_critic.state_dict()},
@@ -672,7 +672,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # Past-self snapshot every league_every-th report: spacing widens the ring's
         # time horizon (8 x every-8th at a 15-min cadence spans ~16h instead of ~2h),
         # so PFSP hard-mode has genuinely older selves to hold the line against.
-        # The counter is per-process; a restart just re-phases the spacing. Until the
+        # The counter rides in the checkpoint, so restarts keep the spacing. Until the
         # ring is full every report adds one, so a fresh run has past selves to play
         # within its first hours instead of after league_every reports.
         report_n += 1
@@ -760,6 +760,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             frozen = _snapshot(frozen)
             done = int(payload["done"])
             frozen_it = int(payload.get("frozen_it", done))
+            report_n = int(payload.get("report_n", 0))
             elapsed_offset = float(payload.get("elapsed", 0.0))
             _set_rng_state(payload["rng"])
             # Restore league continuity (EMA win-rates + past-self ring). Older
@@ -975,11 +976,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             gc.collect(0)                       # reap ~100k Steps + 360 mappings now, off the seam
             if pcol is not None and blk_ids:
                 pcol.recycle(blk_ids)           # pooled blocks back to the workers
-            if max_seconds is not None:                  # anneal entropy over the budget
-                frac = min(total_elapsed() / max_seconds, 1.0)
-                ent = cfg.ent_start + frac * (cfg.ent_end - cfg.ent_start)
-            else:
-                ent = cfg.ent_coef(done)
+            ent = cfg.ent_coef(done)
             t_update = time.perf_counter()
             lr_s = set_lr(opt_actor, opt_critic, cfg, done)
             last_pre_est = critic_metrics(batch)         # score BEFORE fitting this batch

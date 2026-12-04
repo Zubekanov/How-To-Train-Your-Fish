@@ -93,12 +93,64 @@ def test_cancel_pay_never_offered():
 
 def test_target_cancel_never_offered():
     g = _game()
-    a, b = _put(g, "Fish", "Creature"), _put(g, "Fish", "Creature")
+    a, b = _put(g, "Fish", "Creature"), _put(g, "Fish", "Creature", tapped=True)
     g.pending = PendingDecision(type="choose_targets", player="p1",
                                 context={"legal": [a, b], "count": 1})
     m = M.atomic_mask(g, "p1")
     assert m[A.aid("TARGET_CANCEL")] == 0
     assert m[A.aid("PICK_SINGLE", 0)] == 1 and m[A.aid("PICK_SINGLE", 1)] == 1
+
+
+def test_identical_targets_share_one_slot():
+    """Two untapped Islands of one player are the same Mind Bend target; the other
+    player's Island, a tapped one, an attacker and a permanent something on the stack
+    already targets are targets of their own."""
+    from fishrl.forgetful_fish.state import StackObject
+    g = _game()
+    i1, i2 = _put(g, "Island", "Land - Island"), _put(g, "Island", "Land - Island")
+    i3 = _put(g, "Island", "Land - Island", tapped=True)
+    o1 = _put(g, "Island", "Land - Island", pid="p2")
+    f1, f2, f3 = (_put(g, "Fish", "Creature") for _ in range(3))
+    g.combat.attackers = {f2: {"target": "p2", "blockers": []}}
+    g.stack.append(StackObject(stack_id="s", kind="spell", source_instance_id="x",
+                               controller="p2", targets=[{"type": "object", "id": f3}]))
+    legal = [i1, i2, i3, o1, f1, f2, f3]
+    g.pending = PendingDecision(type="choose_targets", player="p1",
+                                context={"legal": legal, "count": 1})
+    m = M.atomic_mask(g, "p1")
+    offered = [legal[k] for k in range(len(legal)) if m[A.aid("PICK_SINGLE", k)]]
+    assert offered == [i1, i3, o1, f1, f2, f3]
+
+
+def test_end_turn_is_offered_only_where_it_differs_from_pass():
+    from fishrl.env.aec_env import FishAEC
+    env = FishAEC()
+    env.reset(seed=0)
+    rng = np.random.default_rng(0)
+    seen = set()
+    for _ in range(600):
+        s = env.agent_selection
+        if env.terminations[s] or env.truncations[s]:
+            break
+        g, m = env.g, env.observe(s)["action_mask"]
+        if g.pending.type == "priority" and env._builder is None:
+            offered = bool(m[A.aid("END_TURN")])
+            mine = g.active_player == s and not g.stack
+            assert offered == (mine and g.current_step != "main2"), g.current_step
+            seen.add((g.current_step, offered))
+        env.step(int(rng.choice(np.flatnonzero(m))))
+    assert ("main1", True) in seen and ("main2", False) in seen
+
+
+def test_mana_abilities_are_offered_only_inside_a_payment():
+    g = _game()
+    _put(g, "Svyelunite Temple", "Land")
+    g.pending = PendingDecision(type="priority", player="p1")
+    m = M.atomic_mask(g, "p1")
+    assert not any(m[A.aid("ACTIVATE", k)] for k in range(A.ABIL_SLOTS))
+    _pay_pending(g, {"U": 1}, 1)
+    m = M.atomic_mask(g, "p1")
+    assert any(m[A.aid("ACTIVATE", k)] for k in range(A.ABIL_SLOTS))
 
 
 # ── a committed payment can never strand (no-strand pay mask) ──────────────────
@@ -244,8 +296,8 @@ def _obj(g, name, type_line="Instant", pid="p1"):
 
 def test_search_library_offers_one_slot_per_hidden_name():
     """Mystical Tutor over 3 Memory Lapse + 1 Day's Undoing: one slot per name, else
-    Memory Lapse gets 3x the probability of an equal logit. A copy the searcher already
-    knows is its own choice (it has its own library token)."""
+    Memory Lapse gets 3x the probability of an equal logit. The library is shuffled
+    when the search ends, so a copy the searcher had seen before is no different."""
     g = _game()
     ids = [_obj(g, "Memory Lapse") for _ in range(3)] + [_obj(g, "Day's Undoing")]
     g.pending = PendingDecision(type="search_library", player="p1",
@@ -256,7 +308,7 @@ def test_search_library_offers_one_slot_per_hidden_name():
     assert sorted(g.objects[i].name for i in offered) == ["Day's Undoing", "Memory Lapse"]
     g.objects[ids[2]].known_by = ["p1"]
     m = M.atomic_mask(g, "p1")
-    assert sum(int(m[A.aid("PICK_SINGLE", k)]) for k in range(len(items))) == 3
+    assert sum(int(m[A.aid("PICK_SINGLE", k)]) for k in range(len(items))) == 2
 
 
 def test_hand_dedupe_keys_on_opponent_knowledge_only():

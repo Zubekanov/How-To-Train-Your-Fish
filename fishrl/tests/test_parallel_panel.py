@@ -72,47 +72,58 @@ def test_seat_diag_rates_tolerates_no_choice_decisions():
     assert r["choose_first_frac"] != r["choose_first_frac"]           # NaN, not a crash
 
 
-def test_best_score_is_the_minimum_present_anchor():
-    # The score is the LOWEST scripted-anchor wr (the hardest opponent) with its name;
-    # anchors a row doesn't carry (pre-that-heuristic panels) are skipped, not zeroed.
-    assert best_score({"random": 0.9, "attacker": 0.8, "heuristic": 0.5,
-                       "heuristic13": 0.04}) == (0.04, "heuristic13")
-    assert best_score({"heuristic": 0.5, "heuristic13": None}) == (0.5, "heuristic")
-    assert best_score({}) == (float("-inf"), "none")
+def _row(n=200, **wins) -> dict:
+    """A panel row: fresh [wins, games] per anchor, plus a combined rate that harvested
+    games have pulled elsewhere (the gate must not read it)."""
+    return {"fresh": {k: [w, n] for k, w in wins.items()}, **{k: 0.99 for k in wins}}
+
+
+def test_best_score_is_the_minimum_fresh_anchor():
+    # The score is the LOWEST scripted-anchor wr (the hardest opponent) over the
+    # panel's fresh games, with its name and game count; an anchor that played no
+    # fresh game is skipped, not zeroed, and the combined rates are not read.
+    assert best_score(_row(random=180, attacker=160, heuristic=100,
+                           heuristic13=8)) == (0.04, "heuristic13", 200)
+    r = _row(heuristic=100)
+    r["fresh"]["heuristic13"] = [0, 0]
+    assert best_score(r) == (0.5, "heuristic", 200)
+    assert best_score({"heuristic": 0.9}) == (float("-inf"), "none", 0)
 
 
 def test_maybe_save_best_keeps_the_highest_maximin(tmp_path):
-    # best.pt rolls only when the MAXIMIN anchor wr strictly improves; the saved payload
-    # is exactly the one evaluated (distinct sentinels), and best.json records the score.
+    # best.pt rolls only when the MAXIMIN anchor wr improves by more than the noise of
+    # the two panels; the saved payload is exactly the one evaluated (distinct
+    # sentinels), and best.json records the score and the games behind it.
     d = str(tmp_path)
     bpt, bjson = os.path.join(d, BEST), os.path.join(d, BEST_META)
 
-    assert _maybe_save_best(d, {"tag": "a"}, {"heuristic": 0.40, "heuristic13": 0.10}) is True
+    assert _maybe_save_best(d, {"tag": "a"}, _row(heuristic=80, heuristic13=20)) is True
     meta = json.load(open(bjson))
-    assert os.path.exists(bpt) and meta["best_score"] == 0.10
+    assert os.path.exists(bpt) and meta["best_score"] == 0.10 and meta["best_n"] == 200
     assert meta["best_low_anchor"] == "heuristic13"
     import torch
     assert torch.load(bpt, weights_only=False)["tag"] == "a"
 
     # a HIGHER v1.0 wr with a lower minimum is WORSE under the maximin -> ignored
-    assert _maybe_save_best(d, {"tag": "b"}, {"heuristic": 0.60, "heuristic13": 0.05}) is False
+    assert _maybe_save_best(d, {"tag": "b"}, _row(heuristic=120, heuristic13=10)) is False
     assert json.load(open(bjson))["best_score"] == 0.10
     assert torch.load(bpt, weights_only=False)["tag"] == "a"                 # unchanged
 
-    assert _maybe_save_best(d, {"tag": "c"}, {"heuristic": 0.40, "heuristic13": 0.10}) is False
-    assert _maybe_save_best(d, {"tag": "d"}, {"heuristic": 0.45, "heuristic13": 0.12}) is True
-    assert json.load(open(bjson))["best_score"] == 0.12
-    assert torch.load(bpt, weights_only=False)["tag"] == "d"
+    # equal, or better by less than one standard error of the difference (~0.03): noise
+    assert _maybe_save_best(d, {"tag": "c"}, _row(heuristic=80, heuristic13=20)) is False
+    assert _maybe_save_best(d, {"tag": "d"}, _row(heuristic=90, heuristic13=24)) is False
+    assert _maybe_save_best(d, {"tag": "e"}, _row(heuristic=90, heuristic13=30)) is True
+    assert json.load(open(bjson))["best_score"] == 0.15
+    assert torch.load(bpt, weights_only=False)["tag"] == "e"
 
 
-def test_maybe_save_best_supersedes_legacy_v10_keyed_meta(tmp_path):
-    # A best.json written under the old rule (keyed on heuristic v1.0, no best_score,
-    # never measured on the newer anchors) cannot compete under the maximin: the first
-    # panel after the metric change re-seeds the ratchet even with a "worse" v1.0 wr.
+def test_maybe_save_best_reseeds_over_a_meta_without_game_counts(tmp_path):
+    # A best.json from an earlier rule carries no game count to judge noise against:
+    # the first panel re-seeds it.
     d = str(tmp_path)
     with open(os.path.join(d, BEST_META), "w") as f:
-        json.dump({"heuristic": 0.60, "heuristic11": 0.42, "heuristic12": 0.27}, f)
-    assert _maybe_save_best(d, {"tag": "n"}, {"heuristic": 0.35, "heuristic13": 0.04}) is True
+        json.dump({"heuristic": 0.60, "best_score": 0.42}, f)
+    assert _maybe_save_best(d, {"tag": "n"}, _row(heuristic=70, heuristic13=8)) is True
     assert json.load(open(os.path.join(d, BEST_META)))["best_score"] == 0.04
 
 

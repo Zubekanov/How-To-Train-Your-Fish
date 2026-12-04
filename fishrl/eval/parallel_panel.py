@@ -25,12 +25,18 @@ from concurrent.futures import ProcessPoolExecutor
 
 # A rolling "best so far" checkpoint, selected by MAXIMIN over the scripted anchors:
 # a panel's score is its LOWEST anchor win-rate (= the wr vs its hardest opponent,
-# in practice the newest testbench heuristic), and best.pt rolls when that minimum
-# strictly improves. Keying on one fixed anchor (the old rule: heuristic v1.0) let
-# "best" saturate once v1.0 was outgrown while regressions vs harder opponents went
-# unnoticed; the maximin tracks the frontier as harder anchors join the panel.
+# in practice the newest testbench heuristic). Keying on one fixed anchor (the old
+# rule: heuristic v1.0) let "best" saturate once v1.0 was outgrown while regressions
+# vs harder opponents went unnoticed; the maximin tracks the frontier as harder
+# anchors join the panel.
+# The score is measured on the panel's FRESH games only -- the ones the evaluated
+# checkpoint itself just played. Harvested training-window games sharpen the published
+# curves but were played by earlier policies, so they say nothing about this file.
+# best.pt rolls only when the score beats the stored one by more than one standard
+# error of the difference: the maximum over many ~100-game panels otherwise drifts
+# up on noise alone and "best" ends up naming the luckiest panel.
 # best.pt is a full, resume-able checkpoint (same schema as latest.pt); best.json
-# records the winning panel + its `best_score`.
+# records the winning panel, its `best_score` and the games behind it (`best_n`).
 BEST, BEST_META = "best.pt", "best.json"
 
 # Per-worker globals, populated by _init in each subprocess (set once, reused across tasks).
@@ -103,15 +109,16 @@ def _task_seat_diag(start: int, count: int, seed: int) -> dict:
 
 
 def _task_match(trained_is_p1: bool, count: int, base_seed: int) -> tuple:
-    """One orientation of the frozen match: returns (trained_wins, decided_games)."""
+    """One orientation of the frozen match: returns (trained_wins, games). A draw or
+    a decision-cap cut counts against the trained side, as for every other anchor."""
     from fishrl.eval.metrics import _match_models
     m, fz = _G["m"], _G["frozen"]
     _seed_torch(base_seed)
     if trained_is_p1:
-        aw, bw = _match_models(m, fz, count, base_seed, _G["md"], _G["tcm"])
-        return aw, aw + bw
-    aw, bw = _match_models(fz, m, count, base_seed, _G["md"], _G["tcm"])
-    return bw, aw + bw
+        aw, _bw = _match_models(m, fz, count, base_seed, _G["md"], _G["tcm"])
+        return aw, count
+    _aw, bw = _match_models(fz, m, count, base_seed, _G["md"], _G["tcm"])
+    return bw, count
 
 
 def _even_chunks(n: int, k: int) -> list:
@@ -234,30 +241,35 @@ def find_harvest(stats: dict, max_age_s: float, now: float) -> tuple:
 
 
 def best_score(r: dict) -> tuple:
-    """A panel's best.pt score: ``(min anchor wr, name of that anchor)`` over the
-    scripted anchors present in the row — the win-rate vs the checkpoint's HARDEST
-    opponent. Anchors absent from the row (None / missing: a panel from before that
-    heuristic existed) are skipped, not treated as 0."""
-    vals = [(float(r[k]), k) for k in HARVEST_ANCHORS if r.get(k) is not None]
+    """A panel's best.pt score: ``(min anchor wr, name of that anchor, games)`` over
+    the scripted anchors the panel played fresh (``r["fresh"]``: anchor -> [wins,
+    games]) — the win-rate vs the checkpoint's HARDEST opponent. Anchors with no fresh
+    games are skipped, not treated as 0."""
+    vals = [(w / n, k, int(n)) for k, (w, n) in (r.get("fresh") or {}).items()
+            if k in HARVEST_ANCHORS and n > 0]
     if not vals:
-        return float("-inf"), "none"
+        return float("-inf"), "none", 0
     return min(vals)
 
 
+def beats(score: float, n: int, prev: float, prev_n: int) -> bool:
+    """Whether `score` (over n games) exceeds `prev` (over prev_n) by more than one
+    standard error of the difference of the two rates."""
+    se = (score * (1.0 - score) / max(n, 1) + prev * (1.0 - prev) / max(prev_n, 1)) ** 0.5
+    return score > prev + se
+
+
 def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict) -> bool:
-    """If this panel's maximin score (see best_score) beats the stored best, persist the
-    *evaluated* payload to best.pt and record the panel in best.json. Returns True iff a
-    new best was written.
+    """If this panel's maximin score (see best_score) beats the stored best by more
+    than the noise (see beats), persist the *evaluated* payload to best.pt and record
+    the panel in best.json. Returns True iff a new best was written.
 
     Saves the in-memory `payload` (the checkpoint we just evaluated) rather than re-reading
     latest.pt -- the trainer overwrites latest.pt every ~15 min and a panel takes ~90s, so a
     file copy could capture a *different* checkpoint than the one that earned this win-rate.
     best.json (atomic write) is the source of truth for the threshold; a missing/corrupt file
-    means "no best yet", so the first successful panel always seeds it. The threshold is the
-    stored `best_score`; a legacy best.json without one (written under the old rule, highest
-    wr vs heuristic v1.0, and never measured on the newer anchors) cannot compete under the
-    maximin and is superseded by the first panel after the metric change -- deliberate
-    re-seed, not an accident."""
+    means "no best yet", so the first successful panel always seeds it, as does a
+    best.json without a `best_score` / `best_n` (written under an earlier rule)."""
     from fishrl.train.checkpoint import save_checkpoint
 
     meta_path = os.path.join(ckpt_dir, BEST_META)
@@ -268,15 +280,18 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict) -> bool:
                 prev = json.load(f)
         except (OSError, ValueError):
             prev = None
-    score, low_anchor = best_score(r)
-    if prev is not None and score <= prev.get("best_score", float("-inf")):
+    score, low_anchor, n = best_score(r)
+    if n == 0:
+        return False
+    if (prev is not None and prev.get("best_n")
+            and not beats(score, n, float(prev["best_score"]), int(prev["best_n"]))):
         return False
 
     save_checkpoint(os.path.join(ckpt_dir, BEST), payload)
     tmp = meta_path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({**r, "best_score": score, "best_low_anchor": low_anchor,
-                   "best_metric": "maximin-scripted-anchors"}, f, indent=2)
+        json.dump({**r, "best_score": score, "best_low_anchor": low_anchor, "best_n": n,
+                   "best_metric": "maximin-scripted-anchors-fresh"}, f, indent=2)
     from fishrl.train.checkpoint import replace_with_retry
     replace_with_retry(tmp, meta_path)                # Windows: tolerate a monitor read
     return True
@@ -299,11 +314,9 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     -- more samples, not a cheaper panel. Consumers see one number per anchor either
     way. No harvest -> plain full-target panel, the historic behaviour.
 
-    When `save_best`, also roll best.pt (highest MAXIMIN anchor win-rate seen -- the wr
-    vs the hardest scripted anchor, see best_score) next to the checkpoint; the returned
-    dict carries `new_best` (bool). The gate reads the same combined estimates (harvested
-    forfeit games can only bias them LOW -- see train_loop's wr_train comment -- so it
-    never falsely promotes)."""
+    When `save_best`, also roll best.pt (see best_score / beats: the MAXIMIN anchor
+    win-rate over this panel's fresh games, by more than the noise) next to the
+    checkpoint; the returned dict carries `new_best` (bool)."""
     import torch  # noqa: F401  (ensure torch import cost is paid in the parent too)
 
     from fishrl.train.checkpoint import load_checkpoint
@@ -361,7 +374,7 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
         ex.shutdown(wait=True)
 
     mw = sum(w for w, _ in fa) + sum(w for w, _ in fb)
-    dec = sum(d for _, d in fa) + sum(d for _, d in fb)
+    dec = sum(n for _, n in fa) + sum(n for _, n in fb)       # games played
     # Combined estimate per anchor: harvested window games + the deficit just played.
     combined, anchor_n = {}, {}
     for k in HARVEST_ANCHORS:
@@ -373,15 +386,17 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
         "random": combined["random"],
         "attacker": combined["attacker"],
         "heuristic": combined["heuristic"],
-        "heuristic11": combined["heuristic11"],   # versioned yardsticks; the hardest
-        "heuristic12": combined["heuristic12"],   # of them is what best.pt's maximin
-        "heuristic13": combined["heuristic13"],   # gate keys on (best_score)
+        "heuristic11": combined["heuristic11"],   # versioned yardsticks
+        "heuristic12": combined["heuristic12"],
+        "heuristic13": combined["heuristic13"],
         "frozen": (mw / dec) if dec else 0.5,
         # raw frozen-match counts so follow-mode cycles can be block-aggregated
         # (n_frozen=50 per cycle -> +-7pp alone; 8 cycles -> +-2.5pp)
         "frozen_w": int(mw), "frozen_n": int(dec),
         "n": n_games, "workers": workers,
         "anchor_n": anchor_n, "harvest_from": harvest_from,
+        # this checkpoint's own games, per anchor: what best.pt is judged on
+        "fresh": {k: [int(topup_wins[k]), int(plan[k][0])] for k in HARVEST_ANCHORS},
         "it": int(pl.get("done", 0)), "frozen_it": int(pl.get("frozen_it", 0)),
         "elapsed_h": float(pl.get("elapsed", 0.0)) / 3600.0,
         "took_s": time.perf_counter() - t0,
@@ -477,7 +492,7 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
                                     else sd["choose_first_frac"])   # NaN -> null
         row["seat_diag_n"] = sd["decided"]
     stats_io.append_eval(args.ckpt_dir, row)
-    score, low = best_score(r)
+    score, low, _n = best_score(r)
     best = (f"  *** NEW BEST (maximin {score:.3f} @{low}) -> best.pt ***"
             if r.get("new_best") else "")
     seat = (f" | seat p1={r['seat']['seat_p1_wr']:.3f} p2={r['seat']['seat_p2_wr']:.3f} "

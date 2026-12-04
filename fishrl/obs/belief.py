@@ -63,7 +63,7 @@ def bookkeeper(g, viewer: str) -> tuple[np.ndarray, np.ndarray]:
       * remaining  = deck copies - visible - known, with visible = every card whose
                      identity the viewer can see AND that cannot be in the opponent's
                      hand (own hand, both battlefields, graveyard, exile, stack
-                     sources, viewer-known library slots, a spell paused
+                     sources, library slots the viewer knows (exactly, or within a run), a spell paused
                      mid-resolution, Fact or Fiction's revealed cards), each card once,
       * handn      = the opponent's public hand size.
     remaining is non-negative by construction. If the viewer accounts for every unseen
@@ -86,7 +86,8 @@ def bookkeeper(g, viewer: str) -> tuple[np.ndarray, np.ndarray]:
     seen.update(g.graveyard)
     seen.update(g.exile)
     seen.update(s.source_instance_id for s in g.stack)
-    seen.update(s.instance_id for s in g.library if s.known_by.get(viewer))
+    seen.update(s.instance_id for s in g.library
+                if s.known_by.get(viewer) or s.loose_by.get(viewer))
     ctx = (g.pending.context or {}) if g.pending is not None else {}
     if ctx.get("resolving"):
         # A spell paused mid-resolution is off the stack and not yet in the graveyard.

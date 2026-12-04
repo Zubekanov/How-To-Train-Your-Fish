@@ -208,7 +208,7 @@ def _unpack_buf(d: dict):
     """Columnar dict -> RolloutBuffer with columnar backing (no Step objects)."""
     from fishrl.data.buffer import RolloutBuffer
     buf = RolloutBuffer(games=d.get("games", []), meta=d.get("meta", []))
-    if int(d.get("n", 0)):
+    if int(d.get("n", 0)) or "_blk" in d:     # a stepless game still holds its pooled block
         buf.set_cols([d])
     return buf
 

@@ -14,18 +14,18 @@ from fishrl.obs.encoder import (ACTOR_GLOBALS, CRITIC_GLOBALS, OBS_DIM, TOKENS_D
 
 
 class _G:
-    """Minimal stand-in: deckout_clock reads only these three attributes."""
+    """Minimal stand-in: deckout_clock reads only these attributes."""
 
-    def __init__(self, n, active, step):
+    def __init__(self, n, active, step, turn=5, first="p1"):
         self.library = [None] * n
         self.active_player = active
         self.current_step = step
+        self.turn_number = turn
+        self.first_player = first
 
 
-def _loser_by_simulation(n, active, step):
+def _loser_by_simulation(n, nxt):
     """Ground truth: actually alternate the draws and see who hits the empty library."""
-    drawn_this_turn = step not in ("untap", "upkeep", "draw", "")
-    nxt = ("p2" if active == "p1" else "p1") if drawn_this_turn else active
     left = n
     while True:
         if left == 0:
@@ -34,15 +34,15 @@ def _loser_by_simulation(n, active, step):
         nxt = "p2" if nxt == "p1" else "p1"  # the other seat draws next turn
 
 
-def test_clock_matches_a_simulated_draw_schedule():
+def test_clock_follows_the_next_drawer():
     for n in range(0, 25):
         for active in ("p1", "p2"):
-            for step in ("main1", "main2", "upkeep", "draw", "combat"):
-                truth = _loser_by_simulation(n, active, step)
+            for step in ("upkeep", "draw", "main1", "declare_attackers", "main2", "end"):
                 for viewer in ("p1", "p2"):
                     parity, nxt_is_me, i_deck = deckout_clock(_G(n, active, step), viewer)
+                    nxt = viewer if nxt_is_me else ("p2" if viewer == "p1" else "p1")
                     assert parity == float(n % 2)
-                    assert i_deck == float(truth == viewer), (n, active, step, viewer)
+                    assert i_deck == float(_loser_by_simulation(n, nxt) == viewer)
 
 
 def test_an_extra_draw_flips_who_decks_out():
@@ -54,11 +54,60 @@ def test_an_extra_draw_flips_who_decks_out():
     assert before != after
 
 
-def test_pre_draw_step_gives_the_next_draw_to_the_active_player():
+def test_the_draw_step_has_already_drawn():
     # in upkeep the active player has NOT drawn yet, so the next draw is theirs
     assert deckout_clock(_G(4, "p1", "upkeep"), "p1")[1] == 1.0
-    # by main1 they have drawn, so the next draw belongs to the opponent
+    # the engine draws on entering the draw step: from there on it is the opponent's
+    assert deckout_clock(_G(4, "p1", "draw"), "p1")[1] == 0.0
     assert deckout_clock(_G(4, "p1", "main1"), "p1")[1] == 0.0
+
+
+def test_the_first_turn_has_no_draw():
+    # the first player skips the draw of turn 1: the next draw is the second player's
+    for step in ("", "upkeep", "draw", "main1", "end"):
+        for turn in (0, 1):
+            assert deckout_clock(_G(60, "p1", step, turn=turn, first="p1"), "p1")[1] == 0.0
+            assert deckout_clock(_G(60, "p1", step, turn=turn, first="p1"), "p2")[1] == 1.0
+    assert deckout_clock(_G(60, "p2", "upkeep", turn=2, first="p1"), "p2")[1] == 1.0
+
+
+def test_clock_names_the_seat_that_really_draws_next(monkeypatch):
+    """Against the engine: at every decision of random games, the seat the clock says
+    draws next is the seat whose turn-draw the engine performs next."""
+    from fishrl.env.aec_env import FishAEC
+    from fishrl.forgetful_fish import engine as ENG
+    draws = []                               # (decision index it followed, drawer)
+    seen = [0]
+    real = ENG._enter_step
+
+    def spy(g, step):
+        if step == "draw" and not (g.turn_number == 1 and g.active_player == g.first_player):
+            draws.append((seen[0], g.active_player))
+        return real(g, step)
+
+    monkeypatch.setattr(ENG, "_enter_step", spy)
+    checked = 0
+    for seed in range(6):
+        draws.clear(); seen[0] = 0
+        env = FishAEC(stops_mode="full", max_decisions=1500)
+        env.reset(seed=seed)
+        rng = np.random.default_rng(seed)
+        claims = []                          # (decision index, seat the clock names)
+        while True:
+            s = env.agent_selection
+            if env.terminations[s] or env.truncations[s]:
+                break
+            g = env.g
+            if g.active_player in ("p1", "p2"):
+                claims.append((seen[0], "p1" if deckout_clock(g, "p1")[1] else "p2"))
+            seen[0] += 1
+            env.step(int(rng.choice(np.flatnonzero(env.observe(s)["action_mask"]))))
+        for at, seat in claims:
+            nxt = next((who for k, who in draws if k > at), None)
+            if nxt is not None:
+                assert seat == nxt, (seed, at)
+                checked += 1
+    assert checked > 500
 
 
 def test_clock_is_zeroed_in_the_pregame():

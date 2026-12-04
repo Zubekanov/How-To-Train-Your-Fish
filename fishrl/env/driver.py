@@ -14,15 +14,22 @@ from fishrl.forgetful_fish import engine as E
 # All turn steps, for the "full" stops profile.
 ALL_STEPS = list(E._STEPS)
 
-# Priority-stop profiles seeded at reset via engine.set_player_stops.
-#   "default" — act at own main phases + when responding to an opponent's stack
-#               object (the engine's _human_should_stop default). Small decision
-#               space; the agent is only asked when it can do something meaningful.
-#   "full"    — take priority at every step (ablations / instant-heavy curricula).
+# Priority-stop profiles seeded at reset via engine.set_player_stops. Besides its
+# stops a seat is always asked when an opponent's object is on the stack.
+#   "default" -- own main phases and own combat (after attackers and after blockers
+#                are declared), plus the windows of the opponent's turn a player
+#                acts in: their upkeep (before the draw), beginning of combat (before
+#                attackers), after attackers, after blockers, and their end step.
+#   "full"    -- every step of both turns (ablations).
+# A grant with nothing to choose never reaches the agent (see `pass_idle_priority`),
+# so a stop only costs a decision when the seat could actually do something.
 STOPS_MODES = {
-    "default": {"mine": ["main1", "main2"], "theirs": []},
+    "default": {"mine": ["main1", "declare_attackers", "declare_blockers", "main2"],
+                "theirs": ["upkeep", "begin_combat", "declare_attackers", "declare_blockers",
+                           "end"]},
     "full": {"mine": list(ALL_STEPS), "theirs": list(ALL_STEPS)},
 }
+_COMBAT_STEPS = ("declare_attackers", "declare_blockers", "combat_damage")
 
 
 def is_terminal(g) -> bool:
@@ -52,3 +59,25 @@ def abort_stranded_payment(g, text_change_mode: str) -> bool:
         print(f"[STRAND] aborting empty-mask payment: ctx={pend.context}", flush=True)
     E.cancel_payment(g, pend.player)
     return True
+
+
+def pass_idle_priority(g, text_change_mode: str):
+    """Pass a priority grant that offers the seat nothing to decide; returns None if it
+    passed, else the grant's legality mask (so the caller need not rebuild it).
+
+    Idle means PASS is the only legal action, or the grant is a combat-step window of
+    a combat with no attackers and an empty stack (nothing has changed since the
+    window before it). Such grants are not decisions: they are not shown to the
+    agent, not recorded, and do not count toward the decision cap."""
+    from fishrl.spaces.masking import atomic_mask
+    pend = g.pending
+    idle = g.current_step in _COMBAT_STEPS and not g.combat.attackers and not g.stack
+    mask = None
+    if not idle:
+        mask = atomic_mask(g, pend.player, text_change_mode)
+        idle = int(mask.sum()) == 1                   # PASS is always legal at priority
+    if not idle:
+        return mask
+    if not E.pass_priority(g, pend.player):
+        raise AssertionError("engine refused a pass from the seat holding priority")
+    return None

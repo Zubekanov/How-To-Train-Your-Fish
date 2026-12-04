@@ -77,6 +77,13 @@ The engine under `fishrl/forgetful_fish/` is **vendored** from the Website proje
 treated as read-only; genuine engine fixes found here must be mirrored upstream to the
 `heuristic-testbench` repo.
 
+Awaiting mirroring: library-knowledge tracking (`state.py`: `LibrarySlot.run` and
+`loose_by`, `forget_rearranged`, `forget_scried`, `drop_run`, `settle_runs`, and the
+`draw_card` / `mark_library_known` / `shuffle_library` hooks; `engine.py`:
+`complete_scry`, `_mill`, `start_fof_split`). A scry that keeps its one card on top
+no longer erases the other player's knowledge of it, and a private rearrangement
+leaves the other player knowing which cards are in the run ([6.1](#part-6)).
+
 ---
 
 <a name="part-1"></a>
@@ -847,8 +854,9 @@ pauses training.
 | `it`, `frozen_at` | policy iteration evaluated |
 | `elapsed_h`, `wall_time`, `took_s`, `n`, `workers` | run metadata |
 | `random`, `attacker`, `heuristic`, `heuristic11`, `heuristic12` | anchor win-rates |
-| `frozen` | vs the frozen self (0.5 if nothing decided) |
+| `frozen` | vs the frozen self, wins over all games |
 | `anchor_n` | `{anchor: {train, topup}}` — the sample provenance |
+| `fresh` | `{anchor: [wins, games]}` over the games this panel played itself |
 | `harvest_from` | high-water report `it` consumed |
 | `new_best` | did this panel roll `best.pt` |
 | `source` | `"eval"` (or `"inline"`, `"journald-inline"`) |
@@ -864,12 +872,13 @@ makes harvested and freshly-played games poolable into one estimate.
 Anchors are seeded per-chunk, so a panel is **reproducible for a fixed checkpoint + worker count**
 — hour-over-hour deltas reflect the policy, not sampling noise.
 
-`best.pt` is ratcheted on the **maximin over the scripted anchors** (2026-08-07, was v1.0-only
-before): a panel's `best_score` is its *lowest* anchor win-rate — the wr vs its hardest opponent,
-in practice the newest testbench heuristic — and best.pt rolls when that minimum strictly
-improves. A legacy v1.0-keyed `best.json` (no `best_score`) is superseded by the first panel
-after the change. At n=100 the binomial noise is ±5%, so it is the best *measured* checkpoint,
-not a certainty.
+`best.pt` is ratcheted on the **maximin over the scripted anchors, counted on the panel's fresh
+games** (harvested games were played by earlier policies, so they stay in the reported curve
+only): a panel's `best_score` is its *lowest* fresh anchor win-rate — the wr vs its hardest
+opponent, in practice the newest testbench heuristic — and best.pt rolls when that minimum
+beats the stored one by more than one standard error of the difference between the two rates.
+`best.json` records `best_score`, `best_low_anchor` and `best_n`; one written without `best_n`
+is superseded by the next panel.
 
 ### 3.4 The harvest — why win-rates are "out of more than 100"
 
@@ -1101,10 +1110,17 @@ What a token carries that v3 rows did not:
 | Which stack object targets which card | top four only, via a side pack | `stk_id` on stack tokens (depth from top, six deep), matching `tgt_by` on targets |
 | Spell vs triggered vs activated; modal choice | not encoded | `stk_kind`, `stk_mode` |
 | Permanent vs until-end-of-turn text change | one "altered" bit | `txt_perm`, `txt_eot` |
+| What a card reads once this turn's changes expire | not encoded | `revert_tl`, `revert_ot` |
 | Phased out | not encoded | `phased` |
-| Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom) |
+| Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom; for a rearranged run, its extent and length) |
+| Who knows a library slot | the viewer's exact knowledge only | `lib_know` (each seat: exactly, or within a run) |
 | Which own hand card the opponent has seen | not encoded | `opp_knows` |
+| The spell being cast while its targets or cost are chosen | not encoded | `casting` on the spell (with `stk_mode`), `cast_tgt` on its chosen targets |
+| The spell whose resolution is waiting on a choice | absent | a stack-zone token flagged `resolving` |
+| Graveyard order | not encoded | `gy` (newest card, recency over the last eight) |
 | Land played this turn | not encoded | `land_played` global per player |
+| Islands and creatures controlled, opening hand kept, priority passed, who played first | not encoded | `islands`, `creatures`, `kept`, `passed`, `first` globals per player |
+| Accumulated Knowledge copies in graveyards; picks left in a multi-pick decision | not encoded | `ak_gy`, `picks_left` globals |
 | The acting seat's in-progress compound arrangement | builder progress scalar | `placed_a`/`placed_b`, `place_pos`, `focus`, pending blocks |
 
 The index map holds, for each slot action family (hand slot i, battlefield slot i,
@@ -1115,13 +1131,29 @@ from one shared contract (`spaces/candidates.py`) used by the mask, the action
 application, the compound builder and the encoder, so the four cannot drift.
 
 Visibility is enforced in the encoder, not left to a view helper: the opponent's
-unseen hand cards are identity-free tokens, unknown library cards are absent, and
-the opponent's decision context is hidden (only the pending type and whose decision
-it is are public; Fact or Fiction piles are face up and shown).
+unseen hand cards are identity-free tokens, and the opponent's decision context is
+hidden (only the pending type and whose decision it is are public; Fact or Fiction
+piles are face up and shown).
+
+**Library knowledge.** The actor gets a token for every library slot either seat
+knows something about: the card where the viewer knows it, a face-down token where
+only the opponent does (what the opponent has looked at is public). A slot neither
+seat knows has no token. Knowledge has two grades. A seat knows a slot *exactly*
+(`LibrarySlot.known_by`) after looking at it or placing it. When the other seat
+privately rearranges slots a seat knew (scry keeping the cards on top, Ponder,
+Halimar Depths), that seat still knows which cards are in the run but not their
+order (`LibrarySlot.run`, `loose_by`): the run's tokens carry its extent instead of a
+depth and are packed in name order, so the true order cannot leak. Run knowledge is
+dropped when the rearranger draws from the run unseen, and a run of one slot is exact
+knowledge again. A scry that bottoms a card clears the watcher's knowledge of the
+scried slots, except that a single scried card is known wherever it went. The
+bookkeeper counts loosely known cards as seen. While a seat searches the library it
+sees all of it: one library token per card name with its copy count, the eligible
+names being the candidates.
 
 The critic view is p1-oriented, sees both hands and every pending decision's
-context, gets the true top eight library cards as library tokens (with depth), and
-carries exact per-name library counts in its globals. Counts alone look the same
+context, gets the true top eight library cards as library tokens (with depth and each
+seat's knowledge of them), and carries exact per-name library counts in its globals. Counts alone look the same
 for every library order, so without the top cards a committed scry, put-back or
 reorder could not change the critic's value and those decisions earned credit only
 through the final outcome. It also carries who controls each seat (learner, past self, random,
@@ -1139,12 +1171,36 @@ hand card also keys on whether its owner's opponent knows it, a bit its token
 carries as `opp_knows`, since playing the seen copy reveals less). This holds at
 priority, while paying, for single picks (Mystical Tutor's hidden library cards per
 name, graveyard and put-from-hand picks) and for compound picks (discard, put back,
-bottom, scry, reorder, Fact or Fiction split, attackers, blockers). Two untapped
+bottom, scry, reorder, Fact or Fiction split, attackers, blockers). A target also
+keys on its controller, and a permanent that is in combat or targeted by a stack
+object is a class of its own. Two untapped
 Islands are one payment choice, not two: before this, payment steps offered 4.3
 legal options on average but 2.3 distinct ones, the entropy bonus rewarded spreading
 probability over identical lands, and their advantages were noise. Mystical Tutor
 was worse: all copies of a name share one candidate token, so eight Memory Lapses
 took eight times the probability of a single Day's Undoing at equal logits.
+
+**Which decisions reach the policy** (`env/driver.py`, `env/aec_env.py`,
+`spaces/masking.py`):
+
+- **Stops** (`stops_mode="default"`): a seat gets priority in its own main phases,
+  declare attackers and declare blockers, and in the opponent's upkeep, begin
+  combat, declare attackers, declare blockers and end step, plus whenever an opposing
+  object is on the stack.
+- **Idle grants are passed by the env** and never shown or recorded: a priority grant
+  where PASS is the only legal action, and a combat-step grant with no attackers and
+  an empty stack. The scripted-opponent match applies the same rule, and its decision
+  cap counts the learner's decisions against half the two-seat cap.
+- **Casting keeps priority**: the caster passes as its own action, so it can respond
+  to its own spell.
+- **END_TURN** is legal only where it differs from PASS: the seat is active, the stack
+  is empty and a later step of the turn is one of its stops.
+- **Mana abilities** are offered while paying a cost, not at priority.
+- **Text change** (`text_change_mode="guided"`): one action per distinguishable
+  outcome. The live types are Island plus any type written on a permanent or a spell
+  on the stack; each from-type the change would rewrite is paired with every live
+  type and with one representative of the rest, and one inert pair declines. With
+  nothing to rewrite, the inert pair is the only action.
 
 Per-name count globals (`belief`, `unseen`, `lib_counts`) are divided by
 `COUNT_SCALE` = 10, and the [CLS] projection ends in a LayerNorm, so neither enters
@@ -1209,8 +1265,9 @@ entries underflow to exactly zero probability and entropy stays clean.
   all early game or all late game, and the gradient-noise-scale probe (which assumes
   IID minibatches) read high. The value pass and local CPU inference trim the same
   way; the CUDA-graph inference server stays at full width.
-- **Consistency pairs** (`--critic-consistency`) are adjacent same-seat steps within
-  a turn where the first is a mana-payment step (the in-pay global). Each pair rides
+- **Consistency pairs** (`--critic-consistency`) are consecutive recorded steps of
+  one payment: same game and seat, adjacent rows, both with the in-pay global set.
+  Each pair rides
   in the narrowest micro wide enough for both rows, in the same forward pass. The
   penalty is a pair sum over the mean pairs per minibatch, so every pair weighs the
   same wherever it lands.
@@ -1218,10 +1275,15 @@ entries underflow to exactly zero probability and entropy stays clean.
   undiscounted P(win), so any gamma below 1 adds -(1 - gamma) V per step to the TD
   error, which rewards a losing seat for extra steps; `max_decisions` bounds stalling.
   `lam` stays 0.95 pending calibration (it counts forced steps too).
-- **Fresh-run regime**: `deploy/train-v4.args` (v3's late-run flags such as
-  scenario self-play 0.6 and consistency 25 do not suit an untrained net). The LR
-  decays by cosine over 200k iterations, entropy anneals to 0.008 over 195k, and the
-  past-self ring takes a snapshot every report until full, then every eighth.
+- **Fresh-run regime**: `deploy/train-v4.args` carries v3's final curriculum (its
+  scenario weights, scenario self-play 0.6, scenario boost 0.5) with consistency 2
+  (v3's 25 was tuned on a trained critic). The LR decays by cosine over 200k
+  iterations, entropy anneals to 0.008 over 195k by iteration count, and the
+  past-self ring takes a snapshot every report until full, then every eighth; the
+  report counter is saved in the checkpoint, so a resume keeps the cadence.
+- **Scenario grading**: a terminator grades the lesson against the scripted seat. A
+  scenario game that rolls self-play plays to its natural result, both seats
+  training. A terminator's "draw" is a decided game, not a truncation.
 - **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
   accumulated on the device with one host sync per update, and the
   gradient-noise-scale probe only every `--gns-every` iterations.

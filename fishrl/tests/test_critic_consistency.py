@@ -28,9 +28,12 @@ def test_buffer_det_next():
     for s, v, w, g in seq:
         buf.add(_step(s, v, w, g))
     b = buf.compute(0.99, 0.9)
-    # det_next: same game, same seat, adjacent rows, and a mana-payment step here
+    # det_next: same game, same seat, adjacent rows, both mana-payment steps
     assert b["det_next"].tolist() == [1, -1, -1, -1, 5, -1]
     buf.steps[0].x_act[OBS_IN_PAY] = 0.0                     # not paying a cost: no pair
+    assert buf.compute(0.99, 0.9)["det_next"].tolist() == [-1, -1, -1, -1, 5, -1]
+    buf.steps[0].x_act[OBS_IN_PAY] = 1.0
+    buf.steps[1].x_act[OBS_IN_PAY] = 0.0                     # the payment ended: no pair
     assert buf.compute(0.99, 0.9)["det_next"].tolist() == [-1, -1, -1, -1, 5, -1]
 
 
@@ -48,10 +51,6 @@ def test_jump_metric_pairs():
     assert est["critic_jump_n"] == 2                                 # (0,1) and (1,2); (2,3) not a pair
     exp = ((p[1] - p[0]).abs() + (p[2] - p[1]).abs()) / 2
     assert abs(est["critic_jump_mean"] - float(exp)) < 1e-6
-    # a cross-turn pair is excluded
-    crit[:, CRITIC_TURN] = torch.tensor([3, 4, 4, 4, 7, 7]) / 40.0
-    est = critic_metrics(batch)
-    assert est["critic_jump_n"] == 1
 
 
 def test_consistency_penalty_pulls_pairs_together():
@@ -66,7 +65,6 @@ def test_consistency_penalty_pulls_pairs_together():
         batch = _batch(m)
         n = batch["y_p1"].numel()
         batch["valid"] = torch.zeros(n)                           # no outcome loss
-        batch["crit"][:, CRITIC_TURN] = 0.25                      # all same turn
         det = torch.full((n,), -1, dtype=torch.long); det[0] = 1; det[2] = 3
         batch["det_next"] = det
         opts = make_optimizers(m.actor, m.critic, cfg)
@@ -86,7 +84,6 @@ def test_consistency_penalty_pulls_pairs_together():
     assert st_on["consist_pairs"] == 2
     assert g_off == g0_off                                       # nothing to fit
     assert g_on < 0.5 * g0_on
-    # cross-turn pair is excluded from the penalty (no pairs -> loss exactly 0)
-    batch["crit"][1, CRITIC_TURN] = 0.5; batch["crit"][3, CRITIC_TURN] = 0.5
+    batch["det_next"] = torch.full_like(batch["det_next"], -1)   # no pairs: loss exactly 0
     st = ppo_update(batch, m.actor, m.critic, *opts, cfg, 0.01)
     assert st["critic_consist_loss"] == 0.0 and st["consist_pairs"] == 0

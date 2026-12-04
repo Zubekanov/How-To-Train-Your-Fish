@@ -1,16 +1,21 @@
 """Guided text-change masking (Config.text_change_mode, passed to
 fishrl.spaces.masking.atomic_mask).
 
-The 5x5 choose_text_change block collapses to {EFFECT, NO-OP} in "guided" mode and
-{EFFECT} in "auto": EFFECT = the type written on the targeted card -> the first
-canonical type absent from its controller's permanents; NO-OP = a from-type written
-on none of the targets (provably inert). "full" must stay byte-identical to the
-legacy mask, and guided may only ever SHRINK the legal set.
+The 5x5 choose_text_change block collapses to one action per distinguishable outcome
+in "guided" mode: for the type written on what the spell changes, every replacement
+that means something on the table (Island, and any type written on a permanent or a
+spell) plus one of the types that mean nothing, and a NO-OP = a from-type written on
+none of the changed objects (provably inert). "auto" drops the NO-OP. "full" must
+stay byte-identical to the legacy mask, and guided may only ever SHRINK the legal
+set.
 """
 from __future__ import annotations
 
+import copy
+
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
+from fishrl.forgetful_fish.state import add_text_change
 from fishrl.spaces import action_space as A
 from fishrl.spaces import masking
 
@@ -78,11 +83,51 @@ def test_auto_mode_is_effect_only():
     assert A.text_change_pair(next(iter(ids))) == ("Island", "Plains")
 
 
-def test_guided_falls_back_to_full_when_nothing_to_analyse():
+def test_guided_offers_one_inert_pair_when_nothing_can_change():
     g = _game_with_pending_text_change()
-    g.pending.context["change_targets"] = []    # nothing the helper can read
+    g.pending.context["change_targets"] = []    # e.g. the target left the battlefield
+    for mode in ("guided", "auto"):
+        ids = _tc_ids(masking.atomic_mask(g, "p1", mode))
+        assert len(ids) == 1
+        frm, to = A.text_change_pair(next(iter(ids)))
+        assert E.complete_text_change(copy.deepcopy(g), "p1", frm, to)
+
+
+def test_guided_offers_the_rescue_of_a_changed_land():
+    """A land already turned into a Swamp: turning it back into an Island is its own
+    outcome and must be on offer, next to one of the types that mean nothing."""
+    g = _game_with_pending_text_change()
+    isl = g.pending.context["change_targets"][0]
+    add_text_change(g.objects[isl], "Island", "Swamp", eot=False, turn=g.turn_number)
+    pairs = {A.text_change_pair(li) for li in _tc_ids(masking.atomic_mask(g, "p1", "auto"))}
+    assert pairs == {("Swamp", "Island"), ("Swamp", "Plains")}
+
+
+def test_guided_keeps_types_the_table_carries_apart():
+    """A type written on another permanent is live: changing the target into it is a
+    different outcome from changing it into a type nobody has."""
+    g = _game_with_pending_text_change()
+    other = next(s for s in g.library if g.objects[s.instance_id].name == "Island")
+    g.library.remove(other)
+    o = g.objects[other.instance_id]
+    o.controller = "p1"
+    g.players["p1"].battlefield.append(o.instance_id)
+    add_text_change(o, "Island", "Mountain", eot=False, turn=g.turn_number)
+    pairs = {A.text_change_pair(li) for li in _tc_ids(masking.atomic_mask(g, "p1", "auto"))}
+    assert pairs == {("Island", "Plains"), ("Island", "Mountain")}
+
+
+def test_guided_vision_charm_land_mode_changes_the_lands_on_the_table():
+    """Vision Charm's land mode names no target: it rewrites every land. The guided
+    mask reads the types the lands carry instead of falling back to all 20 pairs."""
+    g = _game_with_pending_text_change()
+    ctx = g.pending.context
+    ctx["change_targets"] = []
+    ctx["then"] = "vision_land"
     ids = _tc_ids(masking.atomic_mask(g, "p1", "guided"))
-    assert len(ids) == 20                       # never invents; falls back to full
+    pairs = {A.text_change_pair(li) for li in ids}
+    assert ("Island", "Plains") in pairs and len(pairs) == 2
+    assert all(frm != "Island" for frm, _to in pairs - {("Island", "Plains")})
 
 
 def test_guided_effect_is_accepted_by_the_engine():

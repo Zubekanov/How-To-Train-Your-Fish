@@ -26,7 +26,6 @@ import torch
 from fishrl.models import device_of
 from fishrl.models.backbone import token_lengths
 from fishrl.obs import encoder as E
-from fishrl.obs.encoder import CRITIC_TURN
 from fishrl.train.losses import outcome_bce_sum, ppo_actor_loss
 
 
@@ -132,15 +131,6 @@ def _to_dev(a: np.ndarray, dev) -> torch.Tensor:
     return t.to(dev, non_blocking=True)
 
 
-def _consistency_pairs(det_next: np.ndarray, turn: np.ndarray) -> tuple:
-    """(here, next) host index pairs of same-seat mana-payment steps within one turn:
-    a turn change hides a draw (stochastic), so it is not a consistency pair."""
-    here = np.flatnonzero(det_next >= 0)
-    nxt = det_next[here]
-    same = turn[here] == turn[nxt]
-    return here[same], nxt[same]
-
-
 def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float,
                it: int = 0) -> dict:
     """One PPO update. Each optimizer step is a uniform random minibatch, run as
@@ -213,8 +203,9 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     lens = token_lengths(crit).cpu().numpy()
     here = nxt = np.zeros(0, dtype=np.int64)
     if consist_w > 0:
-        turn = batch["crit"][:, CRITIC_TURN].cpu().numpy()
-        here, nxt = _consistency_pairs(batch["det_next"].numpy(), turn)
+        det_next = batch["det_next"].numpy()
+        here = np.flatnonzero(det_next >= 0)          # consecutive steps of one payment
+        nxt = det_next[here]
     n_pairs = len(here)
     pair_len = np.maximum(lens[here], lens[nxt]) if n_pairs else np.zeros(0, dtype=np.int64)
     widths = np.asarray(_widths(cfg.token_buckets))

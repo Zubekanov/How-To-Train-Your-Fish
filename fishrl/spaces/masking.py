@@ -17,6 +17,13 @@ oscillation is a counted decision with zero game progress):
     paying, so cancelling would hand the card back for free). ``choose_targets``
     is always mandatory-count, so the agent simply picks.
 
+Two priority actions are offered only where they are a choice of their own:
+
+  * ``END_TURN`` (pass until something stops you) only while a later step of the
+    turn is one of the seat's own stops; otherwise it is ``PASS`` under another id.
+  * mana abilities only inside a payment. Mana floated at priority empties with the
+    step, and the pay mask offers every source a cost can use.
+
 Priority/pay legality is read from :func:`state.current_view` (which already
 refines play/cycle/ability timing for the viewer); decision legality is read from
 ``g.pending.context`` (whose id lists are legal by construction).
@@ -30,7 +37,7 @@ import numpy as np
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.state import (
     CYCLING, PERMANENT_ABILITIES, MODAL_SPELLS, _available_mana, _can_play_now,
-    _is_land, current_view, land_mana_color,
+    _is_land, change_relevant, current_view, land_mana_color,
 )
 from fishrl.spaces import action_space as A
 from fishrl.spaces.candidates import card_key, hand_key, single_keys, single_list
@@ -64,18 +71,19 @@ def _is_land_tl(tl) -> bool:
 
 # ── choose_text_change action-space treatment ────────────────────────────────────
 # "full"   -- the 25-way from->to block (minus the no-op diagonal).
-# "guided" -- {EFFECT, NO-OP}: the type actually written on the targeted card ->
-#             a type absent from the target's controller's permanents, plus one
-#             provably-inert pair (decline). Collapses a 5x5 space the policy had
-#             to learn from +-1 terminal reward into the 2-way choice that is all
-#             the game semantics actually offer.
-# "auto"   -- {EFFECT} alone: a forced decision the collector's single-legal-action
-#             fast path plays with no policy forward (auto-resolve).
-# Guided masking only ever SHRINKS the legal set; on any state it cannot analyse
-# it falls back to the full mask. The mode is an argument (the env owns it), not
-# process state.
+# "guided" -- one action per distinguishable outcome: for each type actually written
+#             on what the spell changes, every replacement type that means something
+#             on the table (Island, and any type written on a permanent or a spell)
+#             plus ONE of the types that mean nothing anywhere (they are
+#             interchangeable), and one provably-inert pair (decline). Covers
+#             severing a link (Island -> a type nobody controls), restoring one
+#             (Swamp -> Island) and matching a type the table already carries.
+# "auto"   -- "guided" without the decline.
+# Guided masking only ever SHRINKS the legal set to one representative per outcome;
+# on a state it cannot analyse it falls back to the full mask. The mode is an
+# argument (the env owns it), not process state.
 TEXT_CHANGE_MODES = ("full", "guided", "auto")
-_BASIC_WORD = {b: re.compile(rf"\b{b}\b") for b in A.BASICS}
+_BASIC_WORD = {b: re.compile(rf"\b{b}s?\b") for b in A.BASICS}
 
 
 def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
@@ -107,7 +115,8 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
     elif t == "choose_targets":
         # NB: no TARGET_CANCEL — targets are mandatory and chosen before paying, so
         # cancelling would be a free, reversible abort of the cast.
-        _single_pick_mask(single_list(g, pend), m, allow_none=False)
+        items = single_list(g, pend)
+        _single_pick_mask(items, m, allow_none=False, keys=single_keys(g, pend, items))
     elif t == "choose_graveyard":
         items = single_list(g, pend)
         _single_pick_mask(items, m, allow_none=ctx.get("may", True),
@@ -180,70 +189,70 @@ def _full_text_change_mask(ctx: dict, m) -> None:
             m[A.aid("TEXT_CHANGE", li)] = 1
 
 
+def _pair(frm: str, to: str) -> int:
+    return A.aid("TEXT_CHANGE", A.BASICS.index(frm) * len(A.BASICS) + A.BASICS.index(to))
+
+
 def _guided_text_change(g, ctx: dict):
-    """(effect_id, noop_id) for the guided/auto modes, or (None, None) to fall back.
+    """(effect ids, noop id or None) for the guided/auto modes.
 
-    EFFECT = (frm, to) where `frm` is the basic-type word actually written on the
-    change targets (the pool's cards only ever carry one) and `to` is the first
-    canonical type ABSENT from the targets' controller's permanents — the pair that
-    severs the "control an Island" linkage (Dandân's sacrifice clause, islandwalk).
-    NO-OP = a from-type present in the engine's from_types but written on none of the
-    targets: the rewrite provably matches nothing. Both ids are ordinary
-    TEXT_CHANGE[5*frm+to] actions the engine accepts, so the mask contract holds."""
-    targets = [g.objects[iid] for iid in ctx.get("change_targets", []) if iid in g.objects]
-    if not targets:
-        return None, None
-    from_types = ctx.get("from_types") or list(A.BASICS)
-    to_types = ctx.get("to_types") or list(A.BASICS)
+    The objects the spell rewrites are its targets (Mind Bend / Crystal Spray) or
+    every land on the battlefield (Vision Charm's land mode). An EFFECT is
+    (frm, to) with `frm` written on one of them. `to` ranges over the types that
+    are live -- Island (blue mana, and what the pool's cards refer to) and any type
+    written on a permanent or a spell on the stack -- plus the first type that is
+    written nowhere: those are interchangeable, so one stands for all.
+    NO-OP = a from-type written on none of the objects: the rewrite provably matches
+    nothing. Every id is an ordinary TEXT_CHANGE[5*frm+to] action the engine accepts,
+    so the mask contract holds."""
+    obj = g.objects
+    if ctx.get("then") == "vision_land":
+        changed = [obj[iid] for p in g.players.values() for iid in p.battlefield
+                   if _is_land_tl(obj[iid].type_line)]
+    else:
+        changed = [obj[iid] for iid in ctx.get("change_targets", []) if iid in obj]
+    from_types = [b for b in A.BASICS if b in (ctx.get("from_types") or A.BASICS)]
+    to_types = [b for b in A.BASICS if b in (ctx.get("to_types") or A.BASICS)]
+    written = [b for b in from_types if any(change_relevant(o, b) for o in changed)]
 
-    def written_on(o, b: str) -> bool:
-        pat = _BASIC_WORD[b]
-        return bool(pat.search(o.type_line or "") or pat.search(o.oracle_text or ""))
+    table = [obj[iid] for p in g.players.values() for iid in p.battlefield]
+    table += [obj[s.source_instance_id] for s in g.stack if s.source_instance_id in obj]
+    live = {"Island"}
+    for o in table:
+        hay = (o.type_line or "") + " " + (o.oracle_text or "")
+        live.update(b for b in A.BASICS if _BASIC_WORD[b].search(hay))
 
-    # frm: the basic type written on the most targets (ties break in canonical order)
-    frm = best_n = None
-    for b in A.BASICS:
-        if b not in from_types:
-            continue
-        n = sum(1 for o in targets if written_on(o, b))
-        if n > 0 and (best_n is None or n > best_n):
-            frm, best_n = b, n
-    if frm is None:
-        return None, None                       # nothing the rewrite could touch
-
-    controller = targets[0].controller or ""
-    if controller not in g.players:
-        return None, None
-    ctrl_bf = [g.objects[iid] for iid in g.players[controller].battlefield
-               if iid in g.objects]
-    to = next((b for b in A.BASICS
-               if b != frm and b in to_types
-               and not any(_BASIC_WORD[b].search(o.type_line or "") for o in ctrl_bf)),
-              None)
-    if to is None:
-        return None, None                       # controller covers all types (not this pool)
-    effect = A.aid("TEXT_CHANGE", A.BASICS.index(frm) * len(A.BASICS) + A.BASICS.index(to))
-
-    noop_frm = next((b for b in A.BASICS
-                     if b in from_types and not any(written_on(o, b) for o in targets)),
-                    None)
+    effects = []
+    for frm in written:
+        dead_taken = False
+        for to in to_types:
+            if to == frm:
+                continue
+            if to not in live:
+                if dead_taken:
+                    continue
+                dead_taken = True
+            effects.append(_pair(frm, to))
     noop = None
+    noop_frm = next((b for b in from_types if b not in written), None)
     if noop_frm is not None:
-        noop_to = next((b for b in A.BASICS if b != noop_frm and b in to_types), None)
+        noop_to = next((b for b in to_types if b != noop_frm), None)
         if noop_to is not None:
-            noop = A.aid("TEXT_CHANGE",
-                         A.BASICS.index(noop_frm) * len(A.BASICS) + A.BASICS.index(noop_to))
-    return effect, noop
+            noop = _pair(noop_frm, noop_to)
+    return effects, noop
 
 
 def _text_change_mask(g, ctx: dict, m, mode: str) -> None:
     if mode != "full":
-        effect, noop = _guided_text_change(g, ctx)
-        if effect is not None:
-            m[effect] = 1
+        effects, noop = _guided_text_change(g, ctx)
+        if not effects and noop is not None:
+            m[noop] = 1                         # nothing it could change: one inert pair
+            return
+        if effects:
+            m[effects] = 1
             if mode == "guided" and noop is not None:
                 m[noop] = 1
-            return                              # guided/auto: the reduced set
+            return
     _full_text_change_mask(ctx, m)              # legacy, and the guided fallback
 
 
@@ -307,6 +316,17 @@ def _affordable(g, viewer: str, colored: dict, generic: int, *, exclude_iid=None
     return E._can_afford(_potential_pool(g, viewer, exclude_iid), colored, generic)
 
 
+def _end_turn_differs(g, viewer: str) -> bool:
+    """END_TURN passes until something stops the seat. It is a different action from
+    PASS only when the seat's own turn still holds one of its stops."""
+    if g.active_player != viewer or g.stack:
+        return False
+    steps = E._STEPS
+    later = steps[steps.index(g.current_step) + 1:]
+    mine = g.players[viewer].stops.get("mine", ())
+    return any(s in mine for s in later)
+
+
 def _priority_mask(g, viewer: str, m) -> None:
     """Object-native priority mask: re-derives the view's can_play / can_cycle /
     modes / ability-availability annotations straight from engine objects and the
@@ -314,14 +334,11 @@ def _priority_mask(g, viewer: str, m) -> None:
     skipping the full UI-view build (which was ~8% of collection wall). MUST stay
     identical to `_priority_mask_ref` -- guarded by test_priority_mask_equivalence."""
     m[A.aid("PASS")] = 1
-    if g.active_player == viewer and not g.stack:
+    if _end_turn_differs(g, viewer):
         m[A.aid("END_TURN")] = 1
     obj = g.objects
     pend = g.pending
-    # current_view's timing refinement (CR 605.3a): mana abilities at your priority
-    # OR during your payment; everything else only at your priority.
     your_priority = pend is not None and pend.type == "priority" and pend.player == viewer
-    in_your_pay = pend is not None and pend.type == "pay" and pend.player == viewer
     for i, iid in enumerate(g.players[viewer].hand[:A.HAND]):
         o = obj[iid]
         if _can_play_now(g, viewer, o):
@@ -349,16 +366,13 @@ def _priority_mask(g, viewer: str, m) -> None:
         if not specs:
             continue
         for idx, spec in enumerate(specs):
-            if idx >= A.ABIL_SLOTS:
+            if idx >= A.ABIL_SLOTS or spec["adds"]:     # mana abilities: payments only
                 continue
-            avail = not (spec["tap"] and o.tapped)      # _ability_view's base availability
-            if avail:
-                avail = (your_priority or in_your_pay) if spec["adds"] else your_priority
-            if not avail:
-                continue
-            # mana abilities cost no mana (they ARE mana); a non-mana ability must be
-            # payable (colour-aware) from OTHER sources, since this one taps/sacs itself.
-            if spec["adds"] or _affordable(g, viewer, *E._parse_cost(spec["cost"]), exclude_iid=iid):
+            if (spec["tap"] and o.tapped) or not your_priority:
+                continue                                # _ability_view's availability
+            # the ability must be payable (colour-aware) from OTHER sources, since
+            # this one taps/sacs itself.
+            if _affordable(g, viewer, *E._parse_cost(spec["cost"]), exclude_iid=iid):
                 m[A.aid("ACTIVATE", i * A.ABIL_SLOTS + idx)] = 1
 
 
@@ -367,7 +381,7 @@ def _priority_mask_ref(g, viewer: str, m) -> None:
     contract `_priority_mask` must stay identical to. Kept as the equivalence oracle
     (test_priority_mask_equivalence), like the *_ref encoders."""
     m[A.aid("PASS")] = 1
-    if g.active_player == viewer and not g.stack:
+    if _end_turn_differs(g, viewer):
         m[A.aid("END_TURN")] = 1
     view = current_view(g, viewer)
     hand_view = view["players"][viewer]["hand"]
@@ -401,9 +415,11 @@ def _priority_mask_ref(g, viewer: str, m) -> None:
             if not (ab.get("available") and idx < A.ABIL_SLOTS):
                 continue
             spec = PERMANENT_ABILITIES[name][idx]
-            # mana abilities cost no mana (they ARE mana); a non-mana ability must be
-            # payable (colour-aware) from OTHER sources, since this one taps/sacs itself.
-            if spec["adds"] or _affordable(g, viewer, *E._parse_cost(spec["cost"]), exclude_iid=iid):
+            if spec["adds"]:                            # mana abilities: payments only
+                continue
+            # the ability must be payable (colour-aware) from OTHER sources, since
+            # this one taps/sacs itself.
+            if _affordable(g, viewer, *E._parse_cost(spec["cost"]), exclude_iid=iid):
                 m[A.aid("ACTIVATE", i * A.ABIL_SLOTS + idx)] = 1
 
 

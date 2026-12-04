@@ -43,4 +43,9 @@ class ScenarioEnv(FishAEC):
         self._refresh()
 
     def _terminal_override(self):
+        # A terminator grades the lesson a scenario sets its scripted seat's opponent.
+        # With both seats on the policy the game plays to its natural result.
+        seat = self.scenario.engine_seat
+        if seat is not None and not self.g.players[seat].is_ai:
+            return None
         return self.scenario.terminator(self)

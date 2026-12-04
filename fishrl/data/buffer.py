@@ -258,7 +258,9 @@ class RolloutBuffer:
         base = len(self.games)
         self._colcache = {}
         both_cols = other.cols and (self.cols or len(self) == 0)
-        if both_cols:
+        if not other.cols and len(other) == 0:
+            pass                                          # no recorded step: only its result
+        elif both_cols:
             for c in other.cols:
                 c = dict(c)
                 if int(c["n"]):
@@ -298,11 +300,13 @@ class RolloutBuffer:
         has_choice = _host((mask != 0).sum(1) > 1) if T else np.zeros(0, dtype=np.bool_)
         in_pay = _host(x_act[:, OBS_IN_PAY] > 0.5) if T else np.zeros(0, dtype=np.bool_)
         adv = np.zeros(T, dtype=np.float32)
-        # index of the next decision of the SAME seat in the SAME game with no opponent
-        # decision in between (steps are appended in decision order), when THIS step
-        # is a mana-payment step; else -1. Paying a cost is information-free
-        # bookkeeping, so V should not move across it (critic_consistency and the
-        # critic-jump telemetry read these pairs).
+        # index of the next step of the SAME payment, when this step and the next
+        # recorded one (same seat, same game) are both mana-payment steps; else -1.
+        # A payment is never interrupted, and two different payments always have the
+        # priority decision that started the second between them, so such a pair
+        # spans nothing but paying: information-free bookkeeping, across which V
+        # should not move (critic_consistency and the critic-jump telemetry read
+        # these pairs).
         det_next = np.full(T, -1, dtype=np.int64)
         segments: dict[tuple, list[int]] = {}
         for i in range(T):
@@ -317,7 +321,7 @@ class RolloutBuffer:
             a, _ret = gae(values, rewards, gamma, lam, bootstrap=bootstrap)
             ia = np.asarray(idxs)
             nxt, here = ia[1:], ia[:-1]
-            adjacent = (nxt == here + 1) & in_pay[here]
+            adjacent = (nxt == here + 1) & in_pay[here] & in_pay[nxt]
             det_next[here[adjacent]] = nxt[adjacent]
             adv[ia] = a
         if has_choice.any():

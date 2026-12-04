@@ -16,7 +16,7 @@ from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.env.apply import apply_atomic
 from fishrl.env.driver import (STOPS_MODES, abort_stranded_payment, is_terminal,
-                               terminal_winner)
+                               pass_idle_priority, terminal_winner)
 from fishrl.obs.encoder import OBS_DIM, encode_observation
 from fishrl.spaces import action_space as A
 from fishrl.spaces.compound import COMPOUND_TYPES, CompoundBuilder
@@ -73,6 +73,7 @@ class FishAEC(AECEnv):
         self.truncations = {a: False for a in self.agents}
         self.infos = {a: {} for a in self.agents}
         self._builder: CompoundBuilder | None = None
+        self._mask: np.ndarray | None = None       # the current priority grant's mask
         self._decisions = 0
         self._scenario_result: str | None = None   # set by a scenario terminator (subclass)
         self.agent_selection = self.possible_agents[0]
@@ -101,9 +102,8 @@ class FishAEC(AECEnv):
     # ── observation ──────────────────────────────────────────────────────────
     def observe(self, agent, out=None):
         """`out`, when given, is a zeroed float32 OBS_DIM buffer the encode fills in
-        place (see encode_observation). The mask is fresh from every source
-        (atomic_mask / builder.mask / zeros all allocate), so copy=False only asserts
-        the dtype instead of paying a defensive copy."""
+        place (see encode_observation). The mask is the env's own array (a priority
+        grant's is built once per decision): callers read it, never write it."""
         acting = agent == self.agent_selection and not self.terminations[agent]
         mask = self._current_mask() if acting else np.zeros(A.N, dtype=np.int8)
         prog = self._builder.progress() if (acting and self._builder is not None) else 0.0
@@ -113,6 +113,8 @@ class FishAEC(AECEnv):
     def _current_mask(self) -> np.ndarray:
         if self._builder is not None:
             return self._builder.mask()
+        if self._mask is not None:
+            return self._mask
         return atomic_mask(self.g, self.agent_selection, self.text_change_mode)
 
     # ── scenario hook ────────────────────────────────────────────────────────
@@ -131,9 +133,15 @@ class FishAEC(AECEnv):
             return None if self._scenario_result == "draw" else self._scenario_result
         return terminal_winner(self.g)
 
+    @property
+    def truncated(self) -> bool:
+        """The episode stopped at the decision cap with no result."""
+        return self._scenario_result is None and not is_terminal(self.g)
+
     # ── internal: advance to the next decision point ─────────────────────────
     def _refresh(self):
         g = self.g
+        self._mask = None
         while True:
             ov = self._terminal_override()
             if ov is not None:
@@ -162,4 +170,8 @@ class FishAEC(AECEnv):
                 self._builder = None
                 if abort_stranded_payment(g, self.text_change_mode):
                     continue
+                if pend.type == "priority":
+                    self._mask = pass_idle_priority(g, self.text_change_mode)
+                    if self._mask is None:
+                        continue
             return

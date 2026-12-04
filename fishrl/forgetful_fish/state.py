@@ -86,6 +86,13 @@ class CardInstance:
 class LibrarySlot:
     instance_id: str
     known_by: dict = field(default_factory=lambda: {"p1": False, "p2": False})
+    # A player who knew cards in a run of slots the other player then rearranged out
+    # of sight still knows WHICH cards are in that run, just not where each one is.
+    # `run[pid]` is the id of the run this slot belongs to from pid's point of view
+    # (absent: pid has not lost track of this slot's position) and `loose_by[pid]`
+    # says pid knows the card's identity somewhere within that run.
+    run: dict = field(default_factory=dict)
+    loose_by: dict = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> "LibrarySlot":
@@ -312,6 +319,12 @@ def draw_card(state: "GameState", player: str, *, log: bool = True) -> str | Non
     slot = state.library.pop(0)
     # whoever knew this top card now knows it in the drawer's hand
     state.objects[slot.instance_id].known_by = [pid for pid, k in slot.known_by.items() if k]
+    # A card drawn out of a run the other player had lost the order of: they cannot
+    # tell which of the run's cards it was, so the run is no longer something they know.
+    for pid, rid in list(slot.run.items()):
+        if pid != player:
+            drop_run(state, pid, rid)
+    settle_runs(state)
     state.players[player].hand.append(slot.instance_id)
     if log:
         state.log.append(f"{state.players[player].name} draws a card.")
@@ -351,6 +364,9 @@ def mark_library_known(state: "GameState", instance_id: str, players) -> None:
         if slot.instance_id == instance_id:
             for pid in players:
                 slot.known_by[pid] = True
+                slot.run.pop(pid, None)              # seen again: its position is exact
+                slot.loose_by.pop(pid, None)
+            settle_runs(state)
             return
 
 
@@ -377,24 +393,92 @@ def shuffle_library(state: "GameState") -> None:
     rng.shuffle(state.library)
     for slot in state.library:
         slot.known_by = {pid: False for pid in state.players}
+        slot.run = {}
+        slot.loose_by = {}
         o = state.objects.get(slot.instance_id)
         if o:
             o.known_by = []
     state.rng_state = _serialize_rng(rng)
 
 
+def drop_run(state: "GameState", pid: str, rid) -> None:
+    """`pid` stops tracking run `rid`: its cards are unknown to them again."""
+    for slot in state.library:
+        if slot.run.get(pid) == rid:
+            del slot.run[pid]
+            slot.loose_by.pop(pid, None)
+
+
+def settle_runs(state: "GameState") -> None:
+    """A run that has shrunk to one slot has only one place its card can be: the
+    player who was tracking it knows that slot exactly again."""
+    for pid in state.players:
+        sizes: dict = {}
+        for slot in state.library:
+            rid = slot.run.get(pid)
+            if rid:
+                sizes[rid] = sizes.get(rid, 0) + 1
+        if 1 not in sizes.values():
+            continue
+        for slot in state.library:
+            rid = slot.run.get(pid)
+            if rid and sizes[rid] == 1:
+                del slot.run[pid]
+                if slot.loose_by.pop(pid, None):
+                    slot.known_by[pid] = True
+
+
 def forget_rearranged(state: "GameState", slots, arranger: str) -> None:
-    """`arranger` privately rearranged a section of the library — clear every
-    *other* player's knowledge of those slots. Opponents can neither learn the
-    new order (the arrangement was private) nor keep relying on the old position
-    of any card they previously knew there, since it may have moved. The
-    arranger's own knowledge is untouched. Use this at any site where a player
-    reorders/keeps-or-bottoms a section of the library out of sight (reorder,
-    scry). `slots` is an iterable of LibrarySlot (e.g. state.library[:n])."""
-    for slot in slots:
-        for pid in state.players:
-            if pid != arranger:
-                slot.known_by[pid] = False
+    """`arranger` privately rearranged a run of library slots that all stay where the
+    run was (a reorder, or a scry that keeps everything on top). The other player
+    cannot learn the new order, but still knows which of the cards they knew are in
+    the run: their exact knowledge of those slots becomes knowledge of the run
+    (`LibrarySlot.run` / `loose_by`). A run overlapping one they had already lost the
+    order of merges with it. The arranger's own knowledge is untouched. `slots` is an
+    iterable of LibrarySlot (e.g. state.library[:n])."""
+    slots = list(slots)
+    for pid in state.players:
+        if pid == arranger:
+            continue
+        old = {s.run[pid] for s in slots if s.run.get(pid)}
+        group = {id(s): s for s in slots}
+        if old:
+            group.update((id(s), s) for s in state.library if s.run.get(pid) in old)
+        group = list(group.values())
+        if len(group) < 2:
+            continue                                 # one slot has one place to be
+        if not any(s.known_by.get(pid) or s.loose_by.get(pid) for s in group):
+            for s in group:                          # nothing in it they know
+                s.run.pop(pid, None)
+            continue
+        rid = 1 + max((s.run.get(pid, 0) for s in state.library), default=0)
+        for s in group:
+            if s.known_by.get(pid):
+                s.known_by[pid] = False
+                s.loose_by[pid] = True
+            s.run[pid] = rid
+
+
+def forget_scried(state: "GameState", kept, bottomed, arranger: str) -> None:
+    """`arranger` scried: `kept` slots stayed on top (in an order they chose) and
+    `bottomed` slots went to the bottom. How many went each way is public, which card
+    did is not. With nothing bottomed this is a reorder of the top. Otherwise the
+    other player can follow a card only if it was the single card scried; in every
+    other case, and for any run the scry took cards out of, their knowledge is gone."""
+    kept, bottomed = list(kept), list(bottomed)
+    if not bottomed:
+        forget_rearranged(state, kept, arranger)
+        return
+    moved = kept + bottomed
+    for pid in state.players:
+        if pid == arranger:
+            continue
+        for rid in {s.run[pid] for s in moved if s.run.get(pid)}:
+            drop_run(state, pid, rid)
+        if len(moved) > 1:
+            for s in moved:
+                s.known_by[pid] = False
+    settle_runs(state)
 
 
 _PERMANENT_TYPES = ("creature", "artifact", "enchantment", "land", "planeswalker", "battle")

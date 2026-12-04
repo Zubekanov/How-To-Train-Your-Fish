@@ -15,7 +15,7 @@ from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.cards import load_decklist
 from fishrl.env.apply import apply_atomic
 from fishrl.env.driver import (STOPS_MODES, abort_stranded_payment, is_terminal,
-                               terminal_winner)
+                               pass_idle_priority, terminal_winner)
 from fishrl.obs.encoder import encode_observation
 from fishrl.spaces import action_space as A
 from fishrl.spaces.compound import COMPOUND_TYPES, CompoundBuilder
@@ -29,7 +29,10 @@ class HeuristicMatch:
 
     `profile` selects the AI version: "heuristic" (v1.0 — the run's long-standing
     opponent and eval anchor) or a versioned profile ("heuristic_1_1",
-    "heuristic_1_2", ... — separate PFSP pool opponents)."""
+    "heuristic_1_2", ... — separate PFSP pool opponents).
+
+    `max_decisions` caps the game in decisions of BOTH seats, as in FishAEC. Only
+    p1's are counted here (the engine plays p2 inline), so p1 gets half of it."""
 
     def __init__(self, stops_mode: str = "default", max_decisions: int = 4000,
                  profile: str = "heuristic", text_change_mode: str = "guided"):
@@ -44,15 +47,17 @@ class HeuristicMatch:
         self.g.players["p2"].name = f"Heuristic AI ({self.profile})"
         E.set_player_stops(self.g, SEAT, STOPS_MODES[self.stops_mode])
         self._builder = None
+        self._mask = None
         self._decisions = 0
         self._sync()
         return self._obs()
 
     def _sync(self) -> None:
         """Ensure a compound builder exists iff p1's current pending needs one;
-        auto-resolve an empty-mask builder (empty-library scry/reorder) and abort a
-        stranded payment, as FishAEC does."""
-        while True:
+        auto-resolve an empty-mask builder (empty-library scry/reorder), abort a
+        stranded payment and pass an idle priority grant, as FishAEC does."""
+        self._mask = None
+        while not is_terminal(self.g):
             pend = self.g.pending
             if pend is not None and pend.player == SEAT and pend.type in COMPOUND_TYPES:
                 if self._builder is None:
@@ -63,14 +68,21 @@ class HeuristicMatch:
                     continue
             else:
                 self._builder = None
-                if (pend is not None and pend.player == SEAT
-                        and abort_stranded_payment(self.g, self.text_change_mode)):
+                if pend is None or pend.player != SEAT:
+                    return
+                if abort_stranded_payment(self.g, self.text_change_mode):
                     continue
+                if pend.type == "priority":
+                    self._mask = pass_idle_priority(self.g, self.text_change_mode)
+                    if self._mask is None:
+                        continue
             return
 
     def _obs(self) -> dict:
         if self._builder is not None:
             mask = self._builder.mask()
+        elif self._mask is not None:
+            mask = self._mask
         elif self.g.pending is not None and self.g.pending.player == SEAT:
             mask = atomic_mask(self.g, SEAT, self.text_change_mode)
         else:
@@ -94,7 +106,7 @@ class HeuristicMatch:
                 raise AssertionError(f"illegal action {A.decode(int(action))}")
             self._decisions += 1
         self._sync()
-        done = is_terminal(g) or self._decisions >= self.max_decisions
+        done = is_terminal(g) or self._decisions >= self.max_decisions // 2
         reward = 0.0
         if is_terminal(g):
             w = terminal_winner(g)

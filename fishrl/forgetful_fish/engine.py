@@ -16,6 +16,7 @@ from fishrl.forgetful_fish.state import (
     GameState, PendingDecision, StackObject, LibrarySlot, Combat, new_game, draw_card, draw_cards,
     play_card, resolve_top, tap_land, untap_last, shuffle_library, _is_land, _is_permanent,
     _mark_seen, _public_object, enters_tapped, mark_library_known, forget_rearranged,
+    forget_scried, settle_runs,
     PERMANENT_ABILITIES,
     CYCLING, _reverse_source, rng_from_state, _serialize_rng,
     BASIC_TYPES, LAND_TYPES, _plural as _plural_word,
@@ -1177,7 +1178,7 @@ def complete_scry(g: GameState, player: str, top_order: list, bottom_order: list
     by_id = {s.instance_id: s for s in g.library[:n]}
     rest = g.library[n:]
     g.library = [by_id[i] for i in top_order] + rest + [by_id[i] for i in bottom_order]
-    forget_rearranged(g, by_id.values(), player)       # the scryer's keep/bottom is private
+    forget_scried(g, [by_id[i] for i in top_order], [by_id[i] for i in bottom_order], player)
     g.pending = None
     parts = ([f"{len(top_order)} to the top"] if top_order else []) \
         + ([f"{len(bottom_order)} to the bottom"] if bottom_order else [])
@@ -1421,6 +1422,7 @@ def start_fof_split(g: GameState, caster: str, source_iid: str) -> bool:
         revealed.append(g.library.pop(0).instance_id)
     if not revealed:
         return False
+    settle_runs(g)
     for cid in revealed:
         g.objects[cid].known_by = ["p1", "p2"]            # revealed to both players
     opp = _OTHER[caster]
@@ -1538,6 +1540,7 @@ def _mill(g: GameState, player: str):
     if not g.library:
         return None
     iid = g.library.pop(0).instance_id
+    settle_runs(g)
     g.graveyard.append(iid)
     _mark_seen(g, iid)
     g.log.append(f"{g.players[player].name} mills {g.objects[iid].name}.")

@@ -31,7 +31,7 @@ def _reference_bookkeeper(g, viewer: str) -> tuple:
     hidden = Counter(obj[iid].name for iid in g.players[opp].hand
                      if viewer not in (obj[iid].known_by or []))
     hidden += Counter(obj[s.instance_id].name for s in g.library
-                      if not s.known_by.get(viewer))
+                      if not (s.known_by.get(viewer) or s.loose_by.get(viewer)))
     out = np.zeros(V.N_NAMES, dtype=np.float64)
     remaining = np.zeros(V.N_NAMES, dtype=np.float64)
     for name, idx in V.NAME_INDEX.items():

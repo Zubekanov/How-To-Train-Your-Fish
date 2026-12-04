@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from fishrl.data.buffer import OBS_DTYPE, RolloutBuffer, Step
+from fishrl.data.buffer import OBS_DTYPE, RolloutBuffer, Step, pack_steps
 from fishrl.env.aec_env import FishAEC
 from fishrl.obs.encoder import OBS_DIM, OBS_IN_PAY
 from fishrl.train.advantages import gae
@@ -116,18 +116,19 @@ def test_adv_normalised_over_choice_rows_only():
 
 
 # -- det_next pairs --
-def test_det_next_links_payment_steps_to_the_adjacent_same_seat_step():
+def test_det_next_links_consecutive_steps_of_one_payment():
     buf = RolloutBuffer()
-    buf.steps = [_step("p1", 0, "p1", pay=True),    # 0 -> 1 (adjacent, same seat)
-                 _step("p1", 0, "p1"),              # 1: not a payment step
-                 _step("p1", 0, "p1", pay=True),    # 2: next decision is the opponent's
-                 _step("p2", 0, "p1", pay=True),    # 3 -> 4
-                 _step("p2", 0, "p1", pay=True),    # 4: next p2 step is in another game
-                 _step("p2", 1, "p2"),
-                 _step("p1", 1, "p2", pay=True)]    # 6: last step of its segment
+    buf.steps = [_step("p1", 0, "p1", pay=True),    # 0 -> 1 (the same payment)
+                 _step("p1", 0, "p1", pay=True),    # 1: the payment ends here
+                 _step("p1", 0, "p1"),              # 2: not a payment step
+                 _step("p1", 0, "p1", pay=True),    # 3: next decision is the opponent's
+                 _step("p2", 0, "p1", pay=True),    # 4 -> 5
+                 _step("p2", 0, "p1", pay=True),    # 5: next p2 step is in another game
+                 _step("p2", 1, "p2", pay=True),
+                 _step("p1", 1, "p2", pay=True)]    # 7: last step of its segment
     buf.games = ["p1", "p2"]
     det = buf.compute(gamma=1.0, lam=1.0)["det_next"].numpy()
-    assert det.tolist() == [1, -1, -1, 4, -1, -1, -1]
+    assert det.tolist() == [1, -1, -1, -1, 5, -1, -1, -1]
 
 
 def test_batch_keys_and_labels():
@@ -242,3 +243,20 @@ def test_release_returns_each_pooled_block_once():
     buf = RolloutBuffer()
     buf.set_cols([{"n": 1, "_blk": 3}, {"n": 2, "_blk": 3}, {"n": 1, "_blk": 5}, {"n": 1}])
     assert buf.release() == [3, 5]
+
+
+def test_stepless_game_keeps_columnar_backing_and_its_block():
+    """A game lost before the learner's first decision has no rows, but in pooled
+    transport it still occupies a block: merging it must neither drop the other games'
+    columns nor lose the block."""
+    from fishrl.train.pcollect import _unpack_buf
+    played = _unpack_buf({**pack_steps([_step("p1", 0, "p1"), _step("p1", 0, "p1")]),
+                          "_blk": 3, "games": ["p1"], "meta": [{}]})
+    stepless = _unpack_buf({"n": 0, "_blk": 5, "games": ["p2"], "meta": [{}]})
+    bare = _unpack_buf({"n": 0, "games": ["p2"], "meta": [{}]})      # unpooled transport
+    merged = RolloutBuffer()
+    for b in (played, stepless, bare):
+        merged.merge(b)
+    assert merged.columnar and len(merged) == 2 and merged.games == ["p1", "p2", "p2"]
+    assert merged.compute(1.0, 1.0)["adv"].shape[0] == 2
+    assert merged.release() == [3, 5]

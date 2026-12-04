@@ -4,19 +4,21 @@ Two views share one card-token format:
 
   * actor (:func:`encode_observation`) -- one seat's fair perspective. The
     opponent's unseen hand cards are hidden tokens (no identity), the library shows
-    only the slots this seat knows, and pending-decision context is shown only for
-    the seat's own decisions (plus Fact or Fiction, which is played face up).
+    the slots either seat knows (face down where only the opponent does), and
+    pending-decision context is shown only for the seat's own decisions (plus Fact
+    or Fiction, which is played face up).
   * critic (:func:`encode_critic`) -- p1-oriented, both hands fully visible, every
-    pending decision's context, no library tokens (exact per-name library counts
-    ride in the globals instead), plus who controls each seat (learner, past self,
-    scripted, which heuristic version) and the training scenario, if any.
+    pending decision's context, the true top of the library with what each seat
+    knows of it, exact per-name library counts, plus who controls each seat
+    (learner, past self, scripted, which heuristic version) and the training
+    scenario, if any.
 
 Vector layout: ``[T_CARD card tokens x CARD_F] [globals] [index map (actor only)]``.
 
 Tokens are packed on the CPU: occupied cards only, zone by zone in priority order
-(own hand, own battlefield, stack, opponent battlefield, opponent hand, known
-library, decision candidates, exile, graveyard), each carrying its zone as a one-hot
-field. The forgetful-fish pool is 80 physical cards with no tokens, so with up to
+(own hand, own battlefield, stack and the spell being resolved, opponent
+battlefield, opponent hand, known library, decision candidates, exile, graveyard),
+each carrying its zone as a one-hot field. The forgetful-fish pool is 80 physical cards with no tokens, so with up to
 six stack-ability duplicates and a few off-table candidates T_CARD = 95 never
 truncates in practice; if it ever would, the graveyard tail (value-ordered) goes
 first. The model appends a [CLS] token (sequence length 96).
@@ -29,9 +31,10 @@ the name embedding, not a token). Integers this small are exact in fp16 storage.
 Relational facts are explicit token fields rather than left to inference: attacker
 link ids on attackers and the matching ids on their blockers, a depth-from-top id
 on each stack token and the matching "targeted by stack object d" bit on its
-target, true library depth on library tokens (the actor's known cards; the
-critic's true top LIB_SLOTS), and the in-progress state of
-the acting seat's compound decision (placed/pile flags, placement order, focus).
+target, library depth and who knows the slot on library tokens, the card being
+cast and its chosen targets while its targets or cost are being settled, graveyard
+recency, and the in-progress state of the acting seat's compound decision
+(placed/pile flags, placement order, focus).
 """
 from __future__ import annotations
 
@@ -40,7 +43,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from fishrl.forgetful_fish.state import BASIC_TYPES, MODAL_SPELLS
+from fishrl.forgetful_fish.state import BASIC_TYPES, MODAL_SPELLS, _swap_basic_type
 from fishrl.obs import vocab as V
 from fishrl.obs.belief import bookkeeper, library_counts
 from fishrl.spaces import action_space as A
@@ -56,7 +59,7 @@ MODE_VOCAB = sorted({m["key"] for spec in MODAL_SPELLS.values() for m in spec})
 L_STACK = 6           # stack tokens = the top six objects; also the stack link-id width
 L_COMBAT = 10         # attacker link ids (creatures are Dandâns; the deck has ten)
 T_CARD = 95           # card tokens per observation (+ [CLS] in the model = 96)
-LIB_SLOTS = 8         # known library cards shown, nearest the top first
+LIB_SLOTS = 8         # library tokens shown, nearest the top first
 
 
 def _layout(fields):
@@ -71,7 +74,7 @@ def _layout(fields):
 CARD_FIELDS, CARD_F = _layout([
     # identity + per-object state (cached per row key, see _build_row)
     ("name", V.N_NAMES), ("unk", 1), ("type", 4), ("basic_tl", 5), ("basic_ot", 5),
-    ("txt_perm", 1), ("txt_eot", 1), ("stats", 4),
+    ("txt_perm", 1), ("txt_eot", 1), ("revert_tl", 5), ("revert_ot", 5), ("stats", 4),
     ("tapped", 1), ("entered", 1), ("mine", 1), ("phased", 1), ("known", 1),
     # written per token
     ("zone", N_ZONES), ("opp_knows", 1),
@@ -79,7 +82,8 @@ CARD_FIELDS, CARD_F = _layout([
     ("focus", 1),
     ("stk_kind", len(STACK_KINDS)), ("stk_mode", len(MODE_VOCAB)), ("stk_id", L_STACK),
     ("stk_tgt_player", 2), ("stk_mine", 1), ("tgt_by", L_STACK),
-    ("lib", 6), ("resolving", 1), ("txt_target", 1),
+    ("lib", 8), ("lib_know", 4), ("gy", 2),
+    ("resolving", 1), ("casting", 1), ("cast_tgt", 1), ("txt_target", 1),
     ("cand_single", 1), ("cand_a", 1), ("cand_b", 1), ("placed_a", 1), ("placed_b", 1),
     ("place_pos", 1), ("cand_count", 1), ("trigger", 1),
 ])
@@ -89,13 +93,14 @@ _CACHED_END = F["known"] + 1          # rows [0, _CACHED_END) come from the row 
 
 # ── globals ───────────────────────────────────────────────────────────────────
 _PLAYER_FIELDS = (("life", 1), ("hand", 1), ("lands", 1), ("untapped", 1), ("pool_total", 1),
-                  ("pool", 5), ("mulligans", 1), ("has_lost", 1), ("land_played", 1))
+                  ("pool", 5), ("mulligans", 1), ("has_lost", 1), ("land_played", 1),
+                  ("islands", 1), ("creatures", 1), ("kept", 1), ("passed", 1), ("first", 1))
 _PER_PLAYER = sum(s for _n, s in _PLAYER_FIELDS)
 _COMMON = [("me", _PER_PLAYER), ("opp", _PER_PLAYER),
            ("turn", 1), ("active_me", 1), ("priority_me", 1), ("library", 1),
            ("stack_depth", 1), ("graveyard", 1), ("exile", 1),
            ("step", V.N_STEPS), ("combat", 4), ("pending", V.N_PENDING), ("pending_me", 1),
-           ("pay", 4), ("clock", 3)]
+           ("pay", 4), ("clock", 3), ("ak_gy", 1), ("picks_left", 1)]
 ACTOR_GLOBALS, ACTOR_G = _layout(_COMMON + [("builder", 1), ("belief", V.N_NAMES),
                                             ("unseen", V.N_NAMES)])
 # The critic is privileged: it also sees who controls each seat and which scenario
@@ -178,18 +183,24 @@ def graveyard_order(items: list, n: int, name_of, type_of) -> list:
 # from an empty library is decided by (library_count mod 2) XOR (whose draw is next).
 # A ReLU net cannot extract parity from len/80 (probed: 0.508 vs a 0.514 base rate),
 # so the clock is handed over directly.
-_PRE_DRAW = ("untap", "upkeep", "draw", "")
-
-
 def deckout_clock(g, viewer: str) -> tuple:
     """(library_parity, next_drawer_is_viewer, viewer_decks_first), each 0/1; zero in
-    the pregame, where the play-order roll has not resolved."""
+    the pregame, where the play-order roll has not resolved.
+
+    The next turn-draw belongs to the active player only before their draw step: the
+    engine draws on entering it, so from the draw step on it is the opponent's. The
+    first player skips the draw of the game's first turn, so until that turn ends
+    the next draw is the second player's."""
     active = g.active_player
     if active not in ("p1", "p2"):
         return 0.0, 0.0, 0.0
     n = len(g.library)
     opp = "p2" if active == "p1" else "p1"
-    nxt = opp if g.current_step not in _PRE_DRAW else active   # the draw step precedes main1
+    first = g.first_player
+    if g.turn_number <= 1 and first in ("p1", "p2"):
+        nxt = "p2" if first == "p1" else "p1"
+    else:
+        nxt = active if g.current_step in ("untap", "upkeep") else opp
     loser = nxt if n % 2 == 0 else ("p2" if nxt == "p1" else "p1")
     return float(n % 2), float(nxt == viewer), float(loser == viewer)
 
@@ -206,10 +217,20 @@ _ROW_CACHE_MAX = 200_000
 
 
 def text_bits(o) -> tuple:
-    """(has_permanent_text_change, has_until_end_of_turn_text_change)."""
+    """(has_permanent_text_change, has_until_end_of_turn_text_change), followed, for a
+    card with an until-end-of-turn change, by the basic-type bits its type line and
+    rules text will read once that change expires (the lasting changes alone)."""
     ch = o.text_changes
-    return (1.0 if any(not c.get("eot") for c in ch) else 0.0,
-            1.0 if any(c.get("eot") for c in ch) else 0.0)
+    perm = 1.0 if any(not c.get("eot") for c in ch) else 0.0
+    if not any(c.get("eot") for c in ch):
+        return (perm, 0.0)
+    tl = o.text_orig.get("type_line", o.type_line) or ""
+    ot = o.text_orig.get("oracle_text", o.oracle_text) or ""
+    for c in ch:
+        if not c.get("eot"):
+            tl = _swap_basic_type(tl, c["frm"], c["to"])
+            ot = _swap_basic_type(ot, c["frm"], c["to"])
+    return (perm, 1.0) + _basic_bits(tl) + _basic_bits(ot)
 
 
 def _static_template(name: str, tl: str, ot: str, tbits) -> np.ndarray:
@@ -228,7 +249,10 @@ def _static_template(name: str, tl: str, ot: str, tbits) -> np.ndarray:
         t[F["basic_tl"]:F["basic_tl"] + 5] = _basic_bits(tl)
         t[F["basic_ot"]:F["basic_ot"] + 5] = _basic_bits(ot)
         if tbits:
-            t[F["txt_perm"]], t[F["txt_eot"]] = tbits
+            t[F["txt_perm"]], t[F["txt_eot"]] = tbits[:2]
+            if len(tbits) > 2:
+                t[F["revert_tl"]:F["revert_tl"] + 5] = tbits[2:7]
+                t[F["revert_ot"]:F["revert_ot"] + 5] = tbits[7:12]
         t[F_KNOWN] = 1.0
         _TEMPLATES[key] = t
     return t
@@ -299,6 +323,23 @@ except ImportError:
 
 
 # ── encoding ──────────────────────────────────────────────────────────────────
+_ISLAND = BASIC_TYPES.index("Island")
+
+
+def _picks_left(pend) -> int:
+    """How many more cards the pending arrangement still asks for (0: not one)."""
+    ctx = pend.context or {}
+    t = pend.type
+    if t in ("putback", "bottom", "discard"):
+        return int(ctx.get("slots") or ctx.get("count") or 0) - len(ctx.get("placed_a", ()))
+    if t in ("scry", "reorder"):
+        return (len(ctx.get("cards", ())) - len(ctx.get("placed_a", ()))
+                - len(ctx.get("placed_b", ())))
+    if t == "fof_split":
+        return len(ctx.get("revealed", ())) - len(ctx.get("assigned", ()))
+    return 0
+
+
 def _write_player(g_vec, off: int, g, pid: str) -> None:
     p = g.players[pid]
     obj = g.objects
@@ -314,6 +355,12 @@ def _write_player(g_vec, off: int, g, pid: str) -> None:
     g_vec[off + 10] = p.mulligans / 7.0
     g_vec[off + 11] = float(bool(p.has_lost))
     g_vec[off + 12] = float(bool(p.land_played_this_turn))
+    g_vec[off + 13] = sum(1 for c in lands if _basic_bits(c.type_line or "")[_ISLAND]) / 10.0
+    g_vec[off + 14] = sum(1 for iid in p.battlefield
+                          if "creature" in (obj[iid].type_line or "").lower()) / 10.0
+    g_vec[off + 15] = float(bool(p.kept))
+    g_vec[off + 16] = float(bool(g.passed.get(pid)))     # passed priority this round
+    g_vec[off + 17] = float(g.first_player == pid)
 
 
 def _write_globals(g_vec, layout: dict, g, viewer: str) -> None:
@@ -348,8 +395,11 @@ def _write_globals(g_vec, layout: dict, g, viewer: str) -> None:
             g_vec[p + 1] = sum(need.values()) / 6.0
             g_vec[p + 2] = ctx.get("generic", 0) / 6.0
             g_vec[p + 3] = 1.0
+        g_vec[layout["picks_left"][0]] = max(_picks_left(pend), 0) / 4.0
     k = layout["clock"][0]
     g_vec[k], g_vec[k + 1], g_vec[k + 2] = deckout_clock(g, viewer)
+    obj = g.objects
+    g_vec[layout["ak_gy"][0]] = sum(1 for iid in g.graveyard if obj[iid].name == _AK) / 4.0
 
 
 class _Packer:
@@ -396,13 +446,14 @@ class _Packer:
                 rest.append(iid)
         return rest
 
-    def extra(self, obj) -> int:
-        """One candidate token (an off-table card or a trigger); -1 when full."""
+    def extra(self, obj, zone: str = "cand") -> int:
+        """One more token (an off-table candidate card, a trigger, a searched
+        library name); -1 when full."""
         if self.n >= T_CARD:
             return -1
         r = self.n
         _encode_obj_into(obj, self.viewer, self.rows[r])
-        self.rows[r, F_ZONE + ZONE_INDEX["cand"]] = 1.0
+        self.rows[r, F_ZONE + ZONE_INDEX[zone]] = 1.0
         self.n += 1
         return r
 
@@ -421,6 +472,21 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
     stack_base = pk.zone("stack", [s.source_instance_id for s in top],
                          [obj.get(s.source_instance_id) for s in top])
     n_stack = pk.n - stack_base
+    pend = g.pending
+    pctx = (pend.context or {}) if pend is not None else {}
+    # A spell paused mid-resolution has left the stack and is not in the graveyard
+    # yet. Everyone can see it, so it keeps a token of its own.
+    res = pctx.get("resolving")
+    if (res in obj and res not in pk.where
+            and pctx.get("resolving_kind", "spell") == "spell"):
+        rb = pk.zone("stack", [res], [obj[res]])
+        if pk.n > rb:
+            r = rows[rb]
+            r[F["stk_kind"] + STACK_KINDS.index("spell")] = 1.0
+            r[F["stk_mine"]] = float(pctx.get("resolving_by") == viewer)
+            mode = obj[res].chosen.get("mode")
+            if mode in MODE_VOCAB:
+                r[F["stk_mode"] + MODE_VOCAB.index(mode)] = 1.0
     pk.zone("opp_bf", op.battlefield, [obj[i] for i in op.battlefield])
     if actor:
         vis = [iid if viewer in (obj[iid].known_by or []) else None for iid in op.hand]
@@ -433,33 +499,15 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
             r = pk.where.get(iid)
             if r is not None and other in (obj[iid].known_by or ()):
                 rows[r, F["opp_knows"]] = 1.0
+    if res is not None and pk.where.get(res) is not None:
+        rows[pk.where[res], F["resolving"]] = 1.0     # the spell, or an ability's source
 
-    # library tokens: the actor sees the cards it knows, nearest the top first; the
-    # critic sees the true top LIB_SLOTS, so a committed scry / reorder / put-back
-    # changes its value (per-name counts alone look the same for every order)
-    n_lib = len(g.library)
-    if actor:
-        lib_known: list = []
-        for d, s in enumerate(g.library):
-            if s.known_by.get(viewer):
-                lib_known.append((d, s.instance_id))
-                if len(lib_known) == LIB_SLOTS:
-                    break
-    else:
-        lib_known = [(d, s.instance_id) for d, s in enumerate(g.library[:LIB_SLOTS])]
-    if lib_known:
-        lib_base = pk.zone("library", [iid for _d, iid in lib_known],
-                           [obj[iid] for _d, iid in lib_known])
-        for j, (d, _iid) in enumerate(lib_known[:pk.n - lib_base]):
-            o = F["lib"]
-            r = rows[lib_base + j]
-            r[o + 0] = d / 80.0
-            r[o + 1] = float(d == 0)
-            r[o + 2] = float(d == 1)
-            r[o + 3] = float(d == 2)
-            r[o + 4] = (n_lib - 1 - d) / 80.0
-            r[o + 5] = float(d == n_lib - 1)
-    pend = g.pending
+    # A library search shows the whole library and ends in a shuffle: its order means
+    # nothing, so the searched cards are packed per name with the candidates instead.
+    searching = (pend is not None and pend.type == "search_library"
+                 and (not actor or pend.player == viewer))
+    if not searching:
+        _library_tokens(g, viewer, opp, actor, pk)
     pend_visible = pend is not None and (not actor or pend.player == viewer
                                          or pend.type in ("fof_split", "fof_choose"))
     index = out[OBS_INDEX:OBS_INDEX + INDEX_DIM] if actor else None
@@ -474,6 +522,13 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
     pk.zone("graveyard", gy, [obj[i] for i in gy])
 
     where = pk.where
+    # graveyard recency: the newest card, and a rank that fades over the last eight
+    gz = F_ZONE + ZONE_INDEX["graveyard"]
+    for rank, iid in enumerate(reversed(g.graveyard[-8:])):
+        r = where.get(iid)
+        if r is not None and rows[r, gz]:
+            rows[r, F["gy"]] = float(rank == 0)
+            rows[r, F["gy"] + 1] = 1.0 - rank / 8.0
     # hand / battlefield action slots -> their tokens
     if index is not None:
         h = INDEX_FIELDS["hand"][0]
@@ -541,15 +596,78 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
             gl[layout["scenario"][0] + V.SCENARIO_INDEX[scenario]] = 1.0
 
 
+def _library_tokens(g, viewer: str, opp: str, actor: bool, pk: _Packer) -> None:
+    """Pack the library tokens, nearest the top first.
+
+    The actor gets a token for every slot either seat knows something about: the card
+    itself where the viewer knows it, a face-down token where only the opponent does
+    (what the opponent has looked at is public). A slot inside a run the opponent
+    rearranged out of the viewer's sight (`LibrarySlot.run`) carries the run's extent
+    instead of a depth, and run tokens are ordered by name, never by true position.
+    The critic gets the true top LIB_SLOTS with both seats' knowledge, so a committed
+    scry / reorder / put-back changes its value (per-name counts alone look the same
+    for every order)."""
+    obj = g.objects
+    n_lib = len(g.library)
+    entries = []          # (sort key, iid or None, lo, hi, in_run, know bits)
+    if actor:
+        span: dict = {}
+        for d, s in enumerate(g.library):
+            rid = s.run.get(viewer)
+            if rid:
+                lo, hi = span.get(rid, (d, d))
+                span[rid] = (min(lo, d), max(hi, d))
+        for d, s in enumerate(g.library):
+            know = (bool(s.known_by.get(viewer)), bool(s.loose_by.get(viewer)),
+                    bool(s.known_by.get(opp)), bool(s.loose_by.get(opp)))
+            if not any(know):
+                continue
+            iid = s.instance_id if (know[0] or know[1]) else None
+            rid = s.run.get(viewer)
+            if rid:
+                lo, hi = span[rid]
+                name = obj[iid].name if iid is not None else "~"
+                key = (lo, 1, name, know)
+            else:
+                lo = hi = d
+                key = (d, 0, "", know)
+            entries.append((key, iid, lo, hi, bool(rid), know))
+        entries.sort(key=lambda e: e[0])
+        entries = entries[:LIB_SLOTS]
+    else:
+        for d, s in enumerate(g.library[:LIB_SLOTS]):
+            know = (bool(s.known_by.get(viewer)), bool(s.loose_by.get(viewer)),
+                    bool(s.known_by.get(opp)), bool(s.loose_by.get(opp)))
+            entries.append((None, s.instance_id, d, d, False, know))
+    if not entries:
+        return
+    base = pk.zone("library", [e[1] for e in entries],
+                   [obj[e[1]] if e[1] is not None else None for e in entries])
+    o, k = F["lib"], F["lib_know"]
+    for j, (_key, _iid, lo, hi, in_run, know) in enumerate(entries[:pk.n - base]):
+        r = pk.rows[base + j]
+        r[o + 0] = lo / 80.0
+        r[o + 4] = (n_lib - 1 - hi) / 80.0
+        if in_run:
+            r[o + 6] = 1.0
+            r[o + 7] = (hi - lo + 1) / 8.0
+        else:
+            r[o + 1] = float(lo == 0)
+            r[o + 2] = float(lo == 1)
+            r[o + 3] = float(lo == 2)
+            r[o + 5] = float(lo == n_lib - 1)
+        r[k:k + 4] = know
+
+
 def _candidates(g, pend, pk: _Packer, index) -> list:
     """Give every candidate of the pending decision a token, fill the index map, and
     return [(token, flag_field), ...] for the candidate flags.
 
     Cards already on the table (hand, battlefield, stack, visible opponent hand) map
-    to their existing tokens; off-table cards (Fact or Fiction reveals, searched
-    library cards, overflowed graveyard cards, triggers waiting to be placed) get a
-    candidate token. Searched cards are hidden library cards, interchangeable per
-    name, so they share one token per name with a copy count. ``name_card`` names map
+    to their existing tokens; off-table cards (Fact or Fiction reveals, overflowed
+    graveyard cards, triggers waiting to be placed) get a candidate token. A library
+    search shows the searcher the whole library: one library token per card name with
+    its copy count, the eligible names being the candidates. ``name_card`` names map
     to name-vocabulary indices instead of tokens. Library cards the viewer knows are
     already library tokens (packed before this); any other library card a decision
     names (scry / reorder for the critic) gets a candidate token."""
@@ -558,26 +676,26 @@ def _candidates(g, pend, pk: _Packer, index) -> list:
     t = pend.type
     by_name: dict = {}
 
-    def token_for(iid, dedupe_name: bool) -> int:
+    def token_for(iid) -> int:
         r = pk.where.get(iid)
         if r is not None:
             return r
         o = obj.get(iid)
         if o is None:
             return -1
-        if dedupe_name:
-            r = by_name.get(o.name)
-            if r is None:
-                r = pk.extra(o)
-                by_name[o.name] = r
-            if r >= 0:
-                pk.rows[r, F["cand_count"]] += 0.25
-            return r
         r = pk.extra(o)
         if r >= 0:
             pk.where[iid] = r
         return r
 
+    if t == "search_library":
+        for slot in g.library:
+            o = obj[slot.instance_id]
+            r = by_name.get(o.name)
+            if r is None:
+                r = by_name[o.name] = pk.extra(o, "library")
+            if r >= 0:
+                pk.rows[r, F["cand_count"]] += 1.0 / COUNT_SCALE
     if t in SINGLE_TYPES:
         items = single_list(g, pend)
         s0 = INDEX_FIELDS["single"][0]
@@ -591,8 +709,10 @@ def _candidates(g, pend, pk: _Packer, index) -> list:
                 r = pk.extra(obj.get(item.get("source")))
                 if r >= 0:
                     pk.rows[r, F["trigger"]] = 1.0
+            elif t == "search_library":
+                r = by_name.get(obj[item].name, -1)
             else:
-                r = token_for(item, dedupe_name=(t == "search_library"))
+                r = token_for(item)
             if index is not None:
                 index[s0 + k] = r
             if r >= 0:
@@ -601,7 +721,7 @@ def _candidates(g, pend, pk: _Packer, index) -> list:
     for field, items in (("a", a_items), ("b", b_items)):
         f0 = INDEX_FIELDS[field][0]
         for k, iid in enumerate(items[:A.CMP_K]):
-            r = token_for(iid, dedupe_name=False)
+            r = token_for(iid)
             if index is not None:
                 index[f0 + k] = r
             if r >= 0:
@@ -609,7 +729,7 @@ def _candidates(g, pend, pk: _Packer, index) -> list:
     if t == "fof_choose":                     # piles shown even though nothing is picked
         ctx = pend.context or {}
         for iid in list(ctx.get("pile1_ids", ())) + list(ctx.get("pile2_ids", ())):
-            token_for(iid, dedupe_name=False)
+            token_for(iid)
     return flags
 
 
@@ -618,10 +738,21 @@ def _decision_flags(g, pend, rows, where, atk_ids, cand_rows) -> None:
     ctx = pend.context or {}
     for r, field in cand_rows:
         rows[r, F[field]] = 1.0
-    res = ctx.get("resolving")
-    if res is not None and where.get(res) is not None:
-        rows[where[res], F["resolving"]] = 1.0
     t = pend.type
+    if t in ("choose_targets", "pay"):
+        # the card whose targets or cost are being settled (a spell in hand, a
+        # cycling card, the permanent whose ability it is) and the targets chosen
+        cast = ctx.get("instance_id") or ctx.get("source")
+        r = where.get(cast)
+        if r is not None:
+            rows[r, F["casting"]] = 1.0
+            mode = g.objects[cast].chosen.get("mode") if ctx.get("instance_id") else None
+            if mode in MODE_VOCAB:
+                rows[r, F["stk_mode"] + MODE_VOCAB.index(mode)] = 1.0
+        for tg in ctx.get("targets") or ():
+            rt = where.get(tg.get("id"))
+            if rt is not None:
+                rows[rt, F["cast_tgt"]] = 1.0
     if t == "choose_text_change":
         for iid in ctx.get("change_targets", ()):
             r = where.get(iid)
@@ -661,6 +792,7 @@ def _decision_flags(g, pend, rows, where, atk_ids, cand_rows) -> None:
             for bid in blockers:
                 rb = where.get(bid)
                 if rb is not None:
+                    rows[rb, F["blocking"]] = 1.0
                     rows[rb, F["blocks"] + li] = 1.0
 
 

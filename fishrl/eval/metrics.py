@@ -36,8 +36,9 @@ def critic_metrics(batch) -> dict:
     """Calibration of the critic on a batch, from the values fill_critic_values
     already computed with THIS (pre-update) critic: value = sign * (2p - 1), so
     p = (sign * value + 1) / 2 -- no second forward. Adds per-turn buckets and the
-    deterministic-transition jump |V(s') - V(s)| over mana-payment pairs (nothing
-    stochastic happens across such a pair, so a calibrated V should barely move)."""
+    deterministic-transition jump |V(s') - V(s)| over consecutive steps of one mana
+    payment (nothing else happens between them, so a calibrated V should barely
+    move)."""
     keep = batch["valid"] > 0
     y = batch["y_p1"][keep]
     if y.numel() == 0:
@@ -81,8 +82,6 @@ def critic_metrics(batch) -> dict:
         dst = nxt[src]
         ok = pos[dst] >= 0
         a, bpos = pos[src[ok]], pos[dst[ok]]
-        same_turn = turn[a] == turn[bpos]
-        a, bpos = a[same_turn], bpos[same_turn]
         if a.numel():
             jump = (cp[bpos] - cp[a]).abs()
             out["critic_jump_n"] = int(jump.numel())

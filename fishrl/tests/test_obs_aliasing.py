@@ -97,7 +97,7 @@ def test_known_library_card_carries_its_true_depth(g):
         rows = _rows(v)
         r = [i for i in range(E.T_CARD) if rows[i, E.F_ZONE + E.ZONE_INDEX["library"]] == 1.0]
         assert len(r) == 1
-        return _field(rows[r[0]], "lib", 6)
+        return _field(rows[r[0]], "lib", 8)
 
     lt, lb = lib_row(v_top), lib_row(v_bot)
     assert lt[1] == 1.0 and lt[5] == 0.0 and lt[0] == 0.0       # top: depth 0, not bottom
@@ -337,3 +337,294 @@ def test_opponent_pending_context_is_hidden(g):
     idx = v[E.OBS_INDEX:E.OBS_INDEX + E.INDEX_DIM]
     a0, n = E.INDEX_FIELDS["a"]
     assert (idx[a0:a0 + n] == -1).all()
+
+
+# ── what each seat knows of the library ───────────────────────────────────────
+def _lib_rows(v) -> list:
+    rows = _rows(v)
+    return [rows[i] for i in range(E.T_CARD) if rows[i, E.F_ZONE + E.ZONE_INDEX["library"]]]
+
+
+def test_slot_only_the_opponent_knows_is_a_face_down_library_token(g):
+    """The opponent looked at the top card: the seat sees THAT they know it and where
+    it is, never which card it is."""
+    g.library[0].known_by["p2"] = True
+    v = E.encode_observation(g, "p1")
+    (row,) = _lib_rows(v)
+    assert row[E.F_UNK] == 1.0 and not row[:E.F_UNK].any()
+    assert tuple(_field(row, "lib_know", 4)) == (0.0, 0.0, 1.0, 0.0)
+    assert _field(row, "lib", 8)[1] == 1.0                       # the top slot
+    other = copy.deepcopy(g)                                     # a different card there
+    other.library[0], other.library[5] = other.library[5], other.library[0]
+    other.library[0].known_by["p2"], other.library[5].known_by["p2"] = True, False
+    assert np.array_equal(v, E.encode_observation(other, "p1"))
+
+
+def test_library_token_says_whether_the_opponent_knows_it_too(g):
+    g.library[0].known_by["p1"] = True
+    alone = _lib_rows(E.encode_observation(g, "p1"))[0].copy()
+    g.library[0].known_by["p2"] = True
+    both = _lib_rows(E.encode_observation(g, "p1"))[0]
+    assert tuple(_field(alone, "lib_know", 4)) == (1.0, 0.0, 0.0, 0.0)
+    assert tuple(_field(both, "lib_know", 4)) == (1.0, 0.0, 1.0, 0.0)
+
+
+def test_cards_known_within_a_run_show_the_run_not_their_order(g):
+    """After the opponent rearranges the top three out of sight, the seat's two known
+    cards are tokens carrying the run's extent, and the true order does not reach the
+    observation."""
+    from fishrl.forgetful_fish.state import forget_rearranged
+    names = [g.objects[s.instance_id].name for s in g.library[:3]]
+    for s in g.library[:2]:
+        s.known_by["p1"] = True
+    for s in g.library[:3]:
+        s.known_by["p2"] = True
+    forget_rearranged(g, g.library[:3], "p2")
+    v = E.encode_observation(g, "p1")
+    lib = _lib_rows(v)
+    assert len(lib) == 3
+    faces = [r for r in lib if r[E.F_UNK] == 0.0]
+    assert sorted(names[:2]) == sorted(
+        next(n for n, k in E.V.NAME_INDEX.items() if r[k] == 1.0) for r in faces)
+    for r in lib:
+        f = _field(r, "lib", 8)
+        assert f[6] == 1.0 and f[7] == 3 / 8.0 and f[0] == 0.0     # in a run of 3 from the top
+        assert not f[1:4].any()                                      # no exact depth
+    for r in faces:
+        assert tuple(_field(r, "lib_know", 4)) == (0.0, 1.0, 1.0, 0.0)
+    for order in ((1, 0, 2), (2, 1, 0), (0, 2, 1)):
+        h = copy.deepcopy(g)
+        h.library[:3] = [h.library[i] for i in order]
+        assert np.array_equal(v, E.encode_observation(h, "p1")), order
+
+
+def test_critic_library_tokens_carry_each_seats_knowledge(g):
+    g.library[0].known_by["p1"] = True
+    g.library[1].known_by["p2"] = True
+    lib = _lib_rows(E.encode_critic(g))
+    assert len(lib) == E.LIB_SLOTS
+    assert tuple(_field(lib[0], "lib_know", 4)) == (1.0, 0.0, 0.0, 0.0)
+    assert tuple(_field(lib[1], "lib_know", 4)) == (0.0, 0.0, 1.0, 0.0)
+    assert not _field(lib[2], "lib_know", 4).any()
+
+
+def test_library_search_shows_the_whole_library_by_name(g):
+    """The searcher sees every library card: one library token per name with its copy
+    count, the eligible names flagged as the candidates, and no depth (the library is
+    shuffled when the search ends)."""
+    from collections import Counter
+    from fishrl.forgetful_fish import engine as ENG
+    src = _to_hand(g, "Mystical Tutor", "p1")
+    g.players["p1"].hand.remove(src)
+    assert ENG.start_library_search(g, "p1", src, types=("instant", "sorcery"))
+    v = E.encode_observation(g, "p1")
+    lib = _lib_rows(v)
+    counts = Counter(g.objects[s.instance_id].name for s in g.library)
+    assert len(lib) == len(counts)
+    for r in lib:
+        name = next(n for n, k in E.V.NAME_INDEX.items() if r[k] == 1.0)
+        assert abs(_field(r, "cand_count")[0] - counts[name] / E.COUNT_SCALE) < 1e-6
+        assert not _field(r, "lib", 8).any()
+        tl = next(g.objects[s.instance_id].type_line for s in g.library
+                  if g.objects[s.instance_id].name == name).lower()
+        assert bool(_field(r, "cand_single")[0]) == ("instant" in tl or "sorcery" in tl)
+    idx = v[E.OBS_INDEX:E.OBS_INDEX + E.INDEX_DIM]
+    s0 = E.INDEX_FIELDS["single"][0]
+    from fishrl.spaces.candidates import single_list
+    rows = _rows(v)
+    for k, iid in enumerate(single_list(g, g.pending)[:8]):
+        assert rows[int(idx[s0 + k]), E.V.NAME_INDEX[g.objects[iid].name]] == 1.0
+
+
+# ── the spell being resolved, and the spell being cast ────────────────────────
+def test_resolving_spell_has_a_token(g):
+    """Mind Bend (lasting) and Crystal Spray (until end of turn) ask the same
+    text-change question; the spell is off the stack while it resolves, so only its
+    own token tells them apart. The opponent sees it as well."""
+    from fishrl.forgetful_fish import engine as ENG
+    tgt = _to_bf(g, "Island", "p2")
+    seen = {}
+    for name in ("Mind Bend", "Crystal Spray"):
+        h = copy.deepcopy(g)
+        src = _to_hand(h, name, "p1")
+        h.players["p1"].hand.remove(src)
+        assert ENG.start_text_change(h, "p1", src, then="mind_bend", change_targets=[tgt])
+        for viewer in ("p1", "p2"):
+            rows = _rows(E.encode_observation(h, viewer))
+            (r,) = [i for i in range(E.T_CARD) if rows[i, E.F["resolving"]]]
+            assert rows[r, E.F_ZONE + E.ZONE_INDEX["stack"]] == 1.0
+            assert rows[r, E.V.NAME_INDEX[name]] == 1.0
+            assert rows[r, E.F["stk_mine"]] == float(viewer == "p1")
+            assert not _field(rows[r], "stk_id", E.L_STACK).any()      # not on the stack
+        seen[name] = E.encode_observation(h, "p1")
+    assert not np.array_equal(seen["Mind Bend"], seen["Crystal Spray"])
+
+
+def test_card_being_cast_is_marked_while_choosing_targets_and_paying(g):
+    """Two different target spells in hand: which one the targets (and then the mana)
+    are for is on its token, and the chosen target is marked during the payment."""
+    from fishrl.forgetful_fish import engine as ENG
+    from fishrl.forgetful_fish.state import PendingDecision
+    for _ in range(3):
+        _to_bf(g, "Island", "p1")
+    isl = _to_bf(g, "Island", "p2")
+    bend, spray = _to_hand(g, "Mind Bend", "p1"), _to_hand(g, "Crystal Spray", "p1")
+    g.pending = PendingDecision("priority", "p1")
+    for cast in (bend, spray):
+        h = copy.deepcopy(g)
+        assert ENG.play(h, "p1", cast, hold=True) and h.pending.type == "choose_targets"
+        v = E.encode_observation(h, "p1")
+        rows = _rows(v)
+        marked = [i for i in range(E.T_CARD) if rows[i, E.F["casting"]]]
+        assert marked == [_token_of(h, v, cast)]
+        assert ENG.complete_targets(h, "p1", [isl]) and h.pending.type == "pay"
+        v = E.encode_observation(h, "p1")
+        rows = _rows(v)
+        assert [i for i in range(E.T_CARD) if rows[i, E.F["casting"]]] == [_token_of(h, v, cast)]
+        (t,) = [i for i in range(E.T_CARD) if rows[i, E.F["cast_tgt"]]]
+        assert rows[t, E.F_ZONE + E.ZONE_INDEX["opp_bf"]] == 1.0
+        assert rows[t, E.V.NAME_INDEX["Island"]] == 1.0
+
+
+def test_mode_of_a_modal_spell_is_visible_while_paying(g):
+    from fishrl.forgetful_fish import engine as ENG
+    from fishrl.forgetful_fish.state import PendingDecision
+    _to_bf(g, "Island", "p1")
+    charm = _to_hand(g, "Vision Charm", "p1")
+    g.pending = PendingDecision("priority", "p1")
+    seen = []
+    for mode in E.MODE_VOCAB:
+        h = copy.deepcopy(g)
+        assert ENG.play(h, "p1", charm, hold=True, mode=mode) and h.pending.type == "pay"
+        v = E.encode_observation(h, "p1")
+        row = _rows(v)[_token_of(h, v, charm)]
+        assert row[E.F["casting"]] == 1.0
+        seen.append(_field(row, "stk_mode", len(E.MODE_VOCAB)).copy())
+        assert seen[-1][E.MODE_VOCAB.index(mode)] == 1.0
+    assert not np.array_equal(seen[0], seen[1])
+
+
+# ── text changes: what an until-end-of-turn change reverts to ─────────────────
+def test_eot_text_change_shows_what_it_reverts_to(g):
+    """Two lands that both read Plains until end of turn: one was an Island, the other
+    had been made a Swamp for good. They revert to different types."""
+    a, b = _to_bf(g, "Island", "p2"), _to_bf(g, "Island", "p2")
+    assert add_text_change(g.objects[a], "Island", "Plains", eot=True, turn=g.turn_number)
+    assert add_text_change(g.objects[b], "Island", "Swamp", eot=False, turn=g.turn_number)
+    assert add_text_change(g.objects[b], "Swamp", "Plains", eot=True, turn=g.turn_number)
+    assert g.objects[a].type_line == g.objects[b].type_line
+    rows = _rows(E.encode_observation(g, "p1"))
+    ra, rb = _name_row(rows, "Island")
+    back = {tuple(_field(rows[r], "revert_tl", 5)) for r in (ra, rb)}
+    island, swamp = [0.0] * 5, [0.0] * 5
+    island[E.BASIC_TYPES.index("Island")] = 1.0
+    swamp[E.BASIC_TYPES.index("Swamp")] = 1.0
+    assert back == {tuple(island), tuple(swamp)}
+    assert np.array_equal(_field(rows[ra], "basic_tl", 5), _field(rows[rb], "basic_tl", 5))
+
+
+# ── combat: blockers being assigned ───────────────────────────────────────────
+def test_blocker_assigned_in_a_pending_block_is_marked_blocking(g):
+    from fishrl.forgetful_fish.state import PendingDecision
+    atk = _to_bf(g, "Dandân", "p2")
+    b1, b2 = _to_bf(g, "Dandân", "p1"), _to_bf(g, "Dandân", "p1")
+    g.objects[b2].tapped = True                                   # tell the two apart
+    g.active_player = "p2"
+    g.current_step = "declare_blockers"
+    g.combat.attackers = {atk: {"target": "p1", "blockers": []}}
+    g.pending = PendingDecision("declare_blockers", "p1", {
+        "attackers": [atk], "eligible": [b1, b2], "blocks_pending": {atk: [b1]}})
+    v = E.encode_observation(g, "p1")
+    rows = _rows(v)
+    assert rows[_token_of(g, v, b1), E.F["blocking"]] == 1.0
+    assert rows[_token_of(g, v, b2), E.F["blocking"]] == 0.0
+
+
+# ── graveyard recency ─────────────────────────────────────────────────────────
+def test_newest_graveyard_card_is_marked(g):
+    a, b = _take(g, "Brainstorm"), _take(g, "Ponder")
+    out = {}
+    for order in ((a, b), (b, a)):
+        g.graveyard[:] = list(order)
+        rows = _rows(E.encode_observation(g, "p1"))
+        (newest,) = [r for r in range(E.T_CARD) if rows[r, E.F["gy"]]]
+        out[order] = next(n for n, k in E.V.NAME_INDEX.items() if rows[newest, k] == 1.0)
+        older = [r for r in range(E.T_CARD) if 0 < rows[r, E.F["gy"] + 1] < 1.0]
+        assert len(older) == 1
+    assert out == {(a, b): "Ponder", (b, a): "Brainstorm"}
+
+
+# ── globals ───────────────────────────────────────────────────────────────────
+def _glob(v, name, width=1, actor=True):
+    lay = E.ACTOR_GLOBALS if actor else E.CRITIC_GLOBALS
+    o = E.TOKENS_DIM + lay[name][0]
+    return v[o:o + width]
+
+
+def _player(v, who, field):
+    off = 0
+    for name, size in E._PLAYER_FIELDS:
+        if name == field:
+            return _glob(v, who, E._PER_PLAYER)[off:off + size]
+        off += size
+    raise KeyError(field)
+
+
+def test_play_or_draw_is_visible_from_the_mulligan_on(g):
+    """Keep-or-mulligan is a different decision on the play and on the draw."""
+    from fishrl.forgetful_fish.state import PendingDecision
+    g.current_step, g.turn_number = "", 0
+    g.pending = PendingDecision("mulligan", "p1")
+    g.first_player = "p1"
+    play = E.encode_observation(g, "p1")
+    g.first_player = "p2"
+    draw = E.encode_observation(g, "p1")
+    assert _player(play, "me", "first")[0] == 1.0 and _player(play, "opp", "first")[0] == 0.0
+    assert _player(draw, "me", "first")[0] == 0.0 and _player(draw, "opp", "first")[0] == 1.0
+
+
+def test_opponent_kept_and_passed_are_visible(g):
+    g.players["p2"].kept = False
+    g.passed = {"p1": False, "p2": False}
+    v0 = E.encode_observation(g, "p1")
+    g.players["p2"].kept = True
+    g.passed["p2"] = True
+    v1 = E.encode_observation(g, "p1")
+    assert _player(v0, "opp", "kept")[0] == 0.0 and _player(v1, "opp", "kept")[0] == 1.0
+    assert _player(v0, "opp", "passed")[0] == 0.0 and _player(v1, "opp", "passed")[0] == 1.0
+
+
+def test_island_and_creature_counts_are_absolute(g):
+    """Zone pools give fractions and presence; the counts the game turns on (Islands,
+    creatures) are handed over as numbers, and follow a text change."""
+    for _ in range(3):
+        _to_bf(g, "Island", "p1")
+    isl = _to_bf(g, "Island", "p2")
+    _to_bf(g, "Dandân", "p2")
+    _to_bf(g, "Dandân", "p2")
+    v = E.encode_observation(g, "p1")
+    assert abs(_player(v, "me", "islands")[0] - 0.3) < 1e-6
+    assert abs(_player(v, "opp", "islands")[0] - 0.1) < 1e-6
+    assert abs(_player(v, "opp", "creatures")[0] - 0.2) < 1e-6
+    assert _player(v, "me", "creatures")[0] == 0.0
+    add_text_change(g.objects[isl], "Island", "Swamp", eot=True, turn=g.turn_number)
+    assert _player(E.encode_observation(g, "p1"), "opp", "islands")[0] == 0.0
+
+
+def test_accumulated_knowledge_in_the_graveyard_is_counted(g):
+    v0 = E.encode_observation(g, "p1")
+    g.graveyard.extend(_take(g, "Accumulated Knowledge") for _ in range(2))
+    v1 = E.encode_observation(g, "p1")
+    assert _glob(v0, "ak_gy")[0] == 0.0 and _glob(v1, "ak_gy")[0] == 0.5
+
+
+def test_picks_left_counts_down(g):
+    from fishrl.forgetful_fish.state import PendingDecision
+    for name in ("Island", "Dandân", "Brainstorm"):
+        _to_hand(g, name, "p1")
+    hand = g.players["p1"].hand
+    g.pending = PendingDecision("bottom", "p1", {"count": 2})
+    two = E.encode_observation(g, "p1")
+    g.pending.context["placed_a"] = [hand[0]]
+    one = E.encode_observation(g, "p1")
+    assert _glob(two, "picks_left")[0] == 0.5 and _glob(one, "picks_left")[0] == 0.25

@@ -39,18 +39,34 @@ def hand_key(o, owner: str) -> tuple:
     return card_key(o) + (opp in (o.known_by or ()),)
 
 
+def target_key(g, iid) -> tuple:
+    """Interchangeability key for a spell target: two permanents are the same target
+    when one player controls both, they are identical cards (card_key), and neither
+    is in combat or already the target of something on the stack. Anything else (a
+    spell on the stack, a creature in combat) is its own target."""
+    for pid, p in g.players.items():
+        if iid in p.battlefield:
+            break
+    else:
+        return ("iid", iid)
+    atk = g.combat.attackers or {}
+    if iid in atk or any(iid in info.get("blockers", ()) for info in atk.values()):
+        return ("iid", iid)
+    if any(t.get("id") == iid for so in g.stack for t in (so.targets or ())):
+        return ("iid", iid)
+    return (pid,) + card_key(g.objects[iid])
+
+
 def single_keys(g, pend, items: list) -> list | None:
     """Interchangeability keys for a single-pick list (None: every item distinct).
 
-    Searched library cards are hidden and interchangeable per name, except one the
-    picker already knows (it holds its own library token: taking it changes what the
-    picker knows of the library)."""
+    Searched library cards are interchangeable per card: the library is shuffled
+    once the search ends, so which copy is taken changes nothing."""
     t = pend.type
     obj = g.objects
-    if t == "search_library":
-        return [("known", iid) if pend.player in (obj[iid].known_by or ()) else card_key(obj[iid])
-                for iid in items]
-    if t == "choose_graveyard":
+    if t == "choose_targets":
+        return [target_key(g, iid) for iid in items]
+    if t in ("search_library", "choose_graveyard"):
         return [card_key(obj[iid]) for iid in items]
     if t == "put_from_hand":
         return [hand_key(obj[iid], pend.player) for iid in items]

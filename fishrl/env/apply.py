@@ -26,13 +26,15 @@ def apply_atomic(g, viewer: str, action: int) -> bool:
             return E.pass_priority(g, viewer)
         if name == "END_TURN":
             return E.end_turn(g, viewer)
+        # hold=True: the caster keeps priority after casting and passes it as an action
+        # of its own, so a second spell can go on the stack above the first
         if name == "PLAY_HAND":
-            return E.play(g, viewer, hand[i])
+            return E.play(g, viewer, hand[i], hold=True)
         if name == "PLAY_HAND_ALT":
             iid = hand[i]
             modes = MODAL_SPELLS.get(g.objects[iid].name) or []
             alt = modes[1]["key"] if len(modes) > 1 else None
-            return E.play(g, viewer, iid, mode=alt)
+            return E.play(g, viewer, iid, hold=True, mode=alt)
         if name == "CYCLE_HAND":
             return E.cycle(g, viewer, hand[i])
         if name == "ACTIVATE":

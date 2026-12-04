@@ -200,11 +200,12 @@ sudo systemctl enable --now fishrl-eval.timer                               # ho
 journalctl -u fishrl-eval.service -f
 ```
 
-**Best checkpoint.** Each panel also rolls `<ckpt-dir>/best.pt` — the highest win-rate-vs-heuristic
-checkpoint seen so far (a full, resume-able snapshot; the winning panel is recorded in `best.json`).
-It is saved from the in-memory payload that was just evaluated, so it always matches the reported
-rate even though the trainer overwrites `latest.pt` mid-eval. Pass `--no-best` to skip it. (n=100
-has ±5% binomial noise, so treat `best.pt` as the best *measured* checkpoint, not a certainty.)
+**Best checkpoint.** Each panel also rolls `<ckpt-dir>/best.pt` (a full, resume-able snapshot; the
+winning panel is recorded in `best.json`). A panel's score is its lowest win-rate over the scripted
+anchors, counted on the games the panel played itself, and it replaces the stored best when it is
+higher by more than one standard error of the difference. It is saved from the in-memory payload
+that was just evaluated, so it always matches the reported rate even though the trainer overwrites
+`latest.pt` mid-eval. Pass `--no-best` to skip it.
 
 **Machine-readable history: `stats.json`.** Both processes also append to
 `<ckpt-dir>/stats.json` (flock + atomic write, see `fishrl/train/stats.py`): the trainer
@@ -279,9 +280,10 @@ deploy/             systemd units + launchers for the offline service (see deplo
 - **Observations** enforce hidden-information legality in the encoder (no
   opponent-hand / unknown-library / opponent-decision leakage), guarded by
   `tests/test_obs_aliasing.py`.
-- **Reward**: sparse terminal ±1 (zero-sum). `stops_mode="default"` keeps the
-  decision space small (act at own mains + responses); `"full"` gives priority at
-  every step.
+- **Reward**: sparse terminal ±1 (zero-sum). `stops_mode="default"` gives priority at
+  a seat's own mains and combat and at the opponent's upkeep, combat and end step;
+  `"full"` gives it at every step. Either way the env passes a grant where PASS is
+  the only legal action.
 
 ## Test
 

@@ -42,10 +42,15 @@ class Critic(nn.Module):
             x = x.unsqueeze(0)
         _h, ctx, _occ = self.backbone(x, width)
         z = self.trunk(ctx)
-        return self.value_head(z).squeeze(-1), self.aux_head(z).squeeze(-1)
+        # The heads run in fp32 whatever the autocast mode: a bf16 logit has 8 bits
+        # of mantissa, which quantises P(p1 win) into steps of up to 0.004 and
+        # collapses it near certainty, and GAE differences those values.
+        with torch.autocast(z.device.type, enabled=False):
+            z = z.float()
+            return self.value_head(z).squeeze(-1), self.aux_head(z).squeeze(-1)
 
     def forward(self, x: torch.Tensor, width: int | None = None) -> torch.Tensor:
         return self.forward_with_aux(x, width)[0]          # logit for P(p1 win)
 
     def p1_winprob(self, x: torch.Tensor, width: int | None = None) -> torch.Tensor:
-        return torch.sigmoid(self.forward(x, width))
+        return torch.sigmoid(self.forward(x, width).float())

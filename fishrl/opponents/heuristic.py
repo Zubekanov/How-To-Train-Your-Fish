@@ -5,7 +5,8 @@ the vendored heuristic AI (:mod:`fishrl.forgetful_fish.ai`), which the engine
 drives itself. Only p1 ever receives a pending decision, so the same action /
 mask / observation machinery as the AEC env applies — driven for one seat.
 
-Use this for evaluation and curriculum, not training (the opponent is fixed).
+Used by the eval panel and by training's pool games against the heuristic
+anchors.
 """
 from __future__ import annotations
 

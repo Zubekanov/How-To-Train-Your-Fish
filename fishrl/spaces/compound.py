@@ -20,7 +20,8 @@ import numpy as np
 from fishrl.forgetful_fish import engine as E
 from fishrl.forgetful_fish.state import PendingDecision
 from fishrl.spaces import action_space as A
-from fishrl.spaces.candidates import COMPOUND_TYPES as _COMPOUND_TYPES, compound_keys, compound_lists
+from fishrl.spaces.candidates import (COMPOUND_TYPES as _COMPOUND_TYPES, card_key,
+                                      compound_keys, compound_lists)
 
 COMPOUND_TYPES = set(_COMPOUND_TYPES)
 
@@ -46,6 +47,8 @@ class CompoundBuilder:
         self.keys = compound_keys(g, pend, self.items)
         if ptype == "declare_blockers":
             self.attackers = b_items
+            self.attacker_keys = [card_key(g.objects[a]) if g is not None and a in g.objects
+                                  else ("iid", a) for a in b_items]
 
         # builder accumulators
         self.top: list[str] = []          # scry
@@ -74,33 +77,58 @@ class CompoundBuilder:
                     m[A.aid("PICK_A", i)] = 1
             if self.allow_shuffle and not self.order:
                 m[A.aid("SHUFFLE")] = 1
-        elif t in ("putback", "bottom", "discard"):
+        elif t in ("putback", "bottom"):
             for i in range(n):
                 if self.items[i] not in self.order:
                     m[A.aid("PICK_A", i)] = 1
+        elif t == "discard":
+            # A discard is a set: picks go in list order, leaving enough cards after
+            # each to finish, so one set is one sequence of picks.
+            start = self.items.index(self.order[-1]) + 1 if self.order else 0
+            last = n - (self.count - len(self.order))
+            for i in range(start, last + 1):
+                m[A.aid("PICK_A", i)] = 1
         elif t == "declare_attackers":
-            for i in range(n):
-                if self.items[i] not in self.attacking:  # ADD only; no reversible toggle-off
-                    m[A.aid("PICK_A", i)] = 1            # (else the agent oscillates forever)
+            # ADD only (no toggle-off to oscillate on), in list order: a set of
+            # attackers is one sequence of picks.
+            start = self.items.index(self.attacking[-1]) + 1 if self.attacking else 0
+            for i in range(start, n):
+                m[A.aid("PICK_A", i)] = 1
             m[A.aid("COMMIT")] = 1
         elif t == "declare_blockers":
-            # attacker focus moves FORWARD only, so the agent can't cycle focus
-            # (PICK_B a, PICK_B b, PICK_B a, ...) without ever assigning/committing.
-            start = 0 if self.sel_attacker is None else self.sel_attacker + 1
-            for j in range(start, min(len(self.attackers), A.CMP_K)):
-                m[A.aid("PICK_B", j)] = 1       # select the next attacker to assign to
-            if self.sel_attacker is not None:
-                for i in range(n):
-                    if i not in self.used_blockers:
-                        m[A.aid("PICK_A", i)] = 1
-            m[A.aid("COMMIT")] = 1
+            # Focusing an attacker (PICK_B) commits to blocking it: the next action
+            # assigns a blocker. Focus moves forward only, to the first of each run of
+            # identical attackers, so a block assignment has one way of being built.
+            free = [i for i in range(n) if i not in self.used_blockers]
+            sel = self.sel_attacker
+            focused_empty = sel is not None and not self.blocks.get(self.attackers[sel])
+            if sel is not None:
+                for i in free:
+                    m[A.aid("PICK_A", i)] = 1
+            if not focused_empty:
+                if free:
+                    seen = set()
+                    for j in range(0 if sel is None else sel + 1,
+                                   min(len(self.attackers), A.CMP_K)):
+                        if self.attacker_keys[j] not in seen:
+                            m[A.aid("PICK_B", j)] = 1
+                        seen.add(self.attacker_keys[j])
+                m[A.aid("COMMIT")] = 1
         elif t == "fof_split":
-            for i in range(n):
-                if self.items[i] not in self.assigned:
+            # Cards are assigned in list order. The first goes to pile 1 (the piles
+            # are interchangeable), and a copy of a card already in pile 2 follows it
+            # there, so a split has one way of being built.
+            i = next((k for k in range(n) if self.items[k] not in self.assigned), None)
+            if i is not None:
+                twin_in_2 = self.keys is not None and any(
+                    self.keys[k] == self.keys[i] and self.items[k] in self.pile2
+                    for k in range(i))
+                if not twin_in_2:
                     m[A.aid("PICK_A", i)] = 1   # pile 1
+                if self.assigned:
                     m[A.aid("PICK_B", i)] = 1   # pile 2
-        if self.keys is not None:
-            self._dedupe(m, n, both=t in ("scry", "fof_split"))
+        if self.keys is not None and t != "fof_split":
+            self._dedupe(m, n, both=t == "scry")
         return m
 
     def _dedupe(self, m, n: int, both: bool) -> None:

@@ -4,20 +4,20 @@ worker processes.
 Collection is per-decision, batch-1, single-threaded Python — on a many-core
 box it uses one core while the rest idle (measured 62% of iteration wall-clock
 at 20 cores). This module keeps a pool of collector processes alive across
-iterations and ships them the CURRENT learner weights with every batch of game
-specs, so the training semantics are unchanged: every game in an iteration is
-played by this iteration's policy (strictly on-policy, exactly like the serial
-path), transitions come back as ordinary RolloutBuffers merged in spec order,
-and ALL bookkeeping (league EMAs, harvest counts, telemetry) stays on the main
-thread. What changes is wall-clock only.
+iterations. `collect` plays every game of an iteration with the CURRENT learner
+weights (strictly on-policy, exactly like the serial path); `submit` / `gather`
+let a pipelined trainer play iteration N+1's games during N's update, with the
+weights as they stood at submit. Either way transitions come back as ordinary
+RolloutBuffers in spec order, and ALL bookkeeping (league EMAs, harvest counts,
+telemetry) stays on the main thread.
 
-Costs shipped per iteration: the learner actor state_dict to each
-worker chunk (a few MB of pickled CPU tensors — trivial against a multi-second
-iteration), plus a frozen past-self's weights riding with any pool-game spec
-against one. Workers pin torch to one thread each (parallelism is across
-processes, the eval panel's proven pattern) and collect on CPU regardless of
-the trainer's device — the update phase, not collection, is what CUDA
-accelerates.
+Weights: the learner's actor is written once per submit into a shared-memory
+ring that every chunk reads by version stamp; a frozen past-self's weights ride
+through the executor pipe with each pool-game spec against one. Results come
+back through pooled shared-memory blocks. Workers pin torch to one thread each
+(parallelism is across processes) and play on CPU; with an inference server
+(fishrl.train.inference) the learner's forwards are batched on the trainer's
+device instead.
 
 Opt-in via Config.collect_workers / --collect-workers (default 0 = the serial
 path, byte-identical for the ODROID service).
@@ -164,6 +164,7 @@ def _collect_one_with(spec: dict, actor):
                      text_change_mode=lite["text_change_mode"])
 
 
+_TIMING, _FAILED = -1, -2          # pseudo-row indices riding in a chunk's result
 _WRING = {"shm": None, "name": None, "ver": -1}
 _WT = {"last_done": None}          # worker-side timing: when the previous task returned
 
@@ -418,11 +419,23 @@ def _collect_chunk(learner_blob, specs: list, torch_seed: int) -> bytes:
                                                               # leak their storage on loads
     t0 = time.perf_counter()
     gap = (t0 - _WT["last_done"]) if _WT["last_done"] is not None else 0.0
-    out = [(spec["idx"], _pack_buf(_collect_one(spec))) for spec in specs]
+    out = []
+    for spec in specs:
+        try:
+            out.append((spec["idx"], _pack_buf(_collect_one(spec))))
+        except Exception:                              # noqa: BLE001 -- reported to the trainer
+            # A game that raises (an engine or env bug in a rare position) would fail
+            # again on every replay of the same seed. It is returned empty with the
+            # traceback; the trainer logs it and decides whether the run goes on.
+            import traceback
+            from fishrl.data.buffer import RolloutBuffer
+            out.append((spec["idx"], _pack_buf(RolloutBuffer())))
+            out.append((_FAILED, {"spec": {k: v for k, v in spec.items() if k != "opp_state"},
+                                  "error": traceback.format_exc()}))
     play = time.perf_counter() - t0
     # worker timing rides along as a pseudo-row: gap = idle between tasks (task
     # feeding / result draining), play = inside the games (engine + forwards)
-    out.append((-1, {"gap": gap, "play": play, "pid": os.getpid()}))
+    out.append((_TIMING, {"gap": gap, "play": play, "pid": os.getpid()}))
     if _SHM_TRANSPORT:
         blob = _shm_pack(out)
     else:
@@ -510,6 +523,8 @@ class ParallelCollector:
             self._lite = lite
             print(f"[pcollect] shm result pool: {n_blocks} x {block_bytes >> 20} MB "
                   f"(pages allocated on first use)", flush=True)
+        self._gen = 0                  # pool generation (see _submit)
+        self.failures: list = []       # games a worker returned empty (see pop_failures)
         self._ex = self._new_executor()
         # Weights ring: the per-iteration learner blob is written ONCE into shared
         # memory and tasks carry a version stamp, instead of every task hauling the
@@ -525,27 +540,47 @@ class ParallelCollector:
         self._dec = ThreadPoolExecutor(max_workers=12, thread_name_prefix="pcollect-decode")
 
     def _new_executor(self) -> ProcessPoolExecutor:
-        # Recycle each worker after this many chunks. Historically this capped an
-        # "hour-scale allocator creep" -- root-caused 2026-08-05 as the torch
-        # tensor-unpickle leak (~19 MB per chunk's weights load; see
-        # inference.np_state), now fixed at the source by the numpy transport
-        # format. Recycling stays as a cheap backstop against whatever leaks
-        # next: a fresh process costs one slow re-warm iteration every `recycle`
-        # iters (all workers hit the cap together -- round-robin, one chunk each).
+        # Recycle each worker after this many chunks: a backstop against a slow leak
+        # in a worker (the one known leak, torch tensor unpickling of the weights, is
+        # fixed at the source by the numpy transport format; see inference.np_state).
+        # All workers reach the cap together (round-robin, one chunk each) and a fresh
+        # worker rebuilds every scenario pool (~20 s), so the cap is set where that
+        # pause is rare: about once in six hours at one chunk per worker per iteration.
+        self._gen += 1
         try:
             return ProcessPoolExecutor(max_workers=self.workers,
                                        initializer=_winit, initargs=(self._lite,),
-                                       max_tasks_per_child=512)
+                                       max_tasks_per_child=8192)
         except TypeError:                              # python < 3.11: no recycling
             return ProcessPoolExecutor(max_workers=self.workers,
                                        initializer=_winit, initargs=(self._lite,))
+
+    def _rebuild(self) -> None:
+        """Replace a pool a dead worker has poisoned (every later submit or result
+        on it raises BrokenProcessPool)."""
+        try:
+            self._ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:                              # noqa: BLE001 -- a dead pool may refuse
+            pass
+        self._ex = self._new_executor()
+
+    def _submit(self, ref, chunk: list, seed: int):
+        """One chunk onto the pool; the future remembers which pool it rode on, so a
+        failure that pool's death caused does not rebuild its replacement."""
+        try:
+            fut = self._ex.submit(_collect_chunk, ref, chunk, seed)
+        except BrokenProcessPool as e:                 # a worker died while the pool idled
+            print(f"[pcollect] pool not usable at submit ({e!r}); rebuilding", flush=True)
+            self._rebuild()
+            fut = self._ex.submit(_collect_chunk, ref, chunk, seed)
+        fut.pool_gen = self._gen
+        return fut
 
     @staticmethod
     def opp_state_for(member) -> dict:
         """A frozen past-self's actor as a numpy state_dict, shipped WITH its spec.
         Workers are anonymous under ProcessPoolExecutor, so a ship-once cache
-        can't guarantee coverage -- and at 1-2 pool games per iteration, a few
-        MB alongside the per-chunk learner shipment is noise."""
+        can't guarantee coverage."""
         return _cpu_state(member.models.actor)
 
     def submit(self, m, specs: list, it: int, per_game: bool = False) -> list:
@@ -571,8 +606,7 @@ class ParallelCollector:
         for w, chunk in enumerate(chunks):
             if chunk:
                 seed = (it * 1009 + w) % (2**31)
-                items.append((self._ex.submit(_collect_chunk, ring_ref, chunk, seed),
-                              chunk, seed))
+                items.append((self._submit(ring_ref, chunk, seed), chunk, seed))
         return items
 
     def _ring_write(self, blob: bytes) -> tuple:
@@ -601,21 +635,37 @@ class ParallelCollector:
 
     def gather(self, items: list, n_specs: int) -> list:
         """Block on the work items and return the RolloutBuffers in spec order.
-        Any chunk failure is retried (see `_retry_chunk`) rather than propagated,
-        so a transient Windows resource spike doesn't end a multi-day run."""
+        Failed chunks are replayed together (see `_retry_chunks`) rather than
+        propagated, so a dead worker or a transient resource spike does not end a
+        multi-day run."""
         out: dict = {}
-        blobs = []
-        for fut, chunk, seed in items:
+        blobs: list = [None] * len(items)
+        failed = []
+        for k, (fut, chunk, seed) in enumerate(items):
             try:
-                blobs.append(fut.result())
+                blobs[k] = fut.result()
             except Exception as e:                     # noqa: BLE001 -- retry ANY chunk failure
-                blobs.append(self._retry_chunk(chunk, seed, e))
+                failed.append((k, fut, chunk, seed, e))
+        for k, blob in self._retry_chunks(failed):
+            blobs[k] = blob
         for decoded in self._dec.map(lambda b: _decode(b, self._pool), blobs):
             for idx, buf in decoded:
                 if idx < 0:
-                    self._note_timing(buf); continue
+                    self._note_pseudo(idx, buf); continue
                 out[idx] = buf
         return [out[i] for i in range(n_specs)]
+
+    def _note_pseudo(self, idx: int, row: dict) -> None:
+        if idx == _FAILED:
+            self.failures.append(row)
+        else:
+            self._note_timing(row)
+
+    def pop_failures(self) -> list:
+        """Games that raised in a worker since the last call, as
+        [{"spec": ..., "error": traceback}]. Each came back as an empty buffer."""
+        out, self.failures = self.failures, []
+        return out
 
     def _note_timing(self, t: dict) -> None:
         self.timing["gap_s"] += t["gap"]; self.timing["play_s"] += t["play"]; self.timing["n"] += 1
@@ -643,12 +693,12 @@ class ParallelCollector:
                 try:
                     blob = fut.result()
                 except Exception as e:                 # noqa: BLE001 -- retry ANY failure
-                    blob = self._retry_chunk(chunk, seed, e)
+                    blob = self._retry_chunks([(i, fut, chunk, seed, e)])[0][1]
                 decoding.append((i, self._dec.submit(_decode, blob, self._pool)))
         for i, df in decoding:
             for idx, buf in df.result():
                 if idx < 0:
-                    self._note_timing(buf); continue
+                    self._note_pseudo(idx, buf); continue
                 got.append((i, buf))
         rest = [items[i] for i in sorted(pending.values())]
         return got, rest
@@ -672,41 +722,52 @@ class ParallelCollector:
             _t.sleep(0.1)
         return self._should_stop()
 
-    def _retry_chunk(self, chunk: list, seed: int, err: Exception) -> bytes:
-        """Replay one failed chunk instead of losing the run to it. Two Windows
-        failure modes seen under system pressure (an eval-panel burst adds ~14 GB
-        of worker processes for a couple of minutes):
-          * a TRANSIENT allocation/pipe failure (MemoryError, or WinError 1450
-            'insufficient system resources' mid-send) -- a gc + backoff clears it;
-          * that same mid-write failure KILLING a worker, which poisons the whole
-            ProcessPoolExecutor (BrokenProcessPool) so every later submit/result on
-            it raises 'pool not usable' -- the pool must be REBUILT before the retry
-            can land. The old code resubmitted to the dead pool and re-raised, which
-            is exactly what turned a blip into a crash after 150h.
-        Backoff escalates to outlast the storm; a rebuild costs one worker re-warm
-        and the recovery iteration replays its chunks serially, but the run survives.
-        A stop requested mid-backoff raises CollectorStopped so the trainer can exit
-        gracefully rather than wait out the whole schedule."""
+    def _retry_chunks(self, failed: list) -> list:
+        """Replay failed chunks instead of losing the run to them; `failed` is
+        [(key, future, chunk, seed, error)], the result [(key, blob)]. Two failure
+        modes under system pressure:
+          * a TRANSIENT allocation or pipe failure (MemoryError, 'insufficient system
+            resources' mid-send): a gc and a backoff clear it;
+          * a worker KILLED mid-task, which poisons the whole ProcessPoolExecutor
+            (BrokenProcessPool on every chunk in flight): the pool is rebuilt ONCE
+            and all of its chunks are resubmitted together, so recovery costs one
+            worker warm-up, not one per chunk.
+        Chunks whose pool was already replaced are resubmitted at once; otherwise the
+        backoff escalates to outlast the storm. A stop requested mid-backoff raises
+        CollectorStopped so the trainer can exit gracefully rather than wait out the
+        whole schedule."""
         import gc
+        out = []
         for attempt, wait in enumerate(self._RETRY_BACKOFFS, 1):
-            broken = isinstance(err, BrokenProcessPool) or bool(getattr(self._ex, "_broken", None))
-            print(f"[pcollect] chunk of {len(chunk)} game(s) failed ({err!r}); "
-                  f"{'rebuilding pool + ' if broken else ''}"
-                  f"retry {attempt}/{len(self._RETRY_BACKOFFS)} after {wait}s", flush=True)
-            gc.collect()
-            if self._sleep_or_stop(wait):
-                raise CollectorStopped()
+            if not failed:
+                break
+            stale = all(isinstance(e, BrokenProcessPool)
+                        and getattr(f, "pool_gen", self._gen) != self._gen
+                        for _k, f, _c, _s, e in failed)
+            broken = bool(getattr(self._ex, "_broken", None)) or any(
+                isinstance(e, BrokenProcessPool)
+                and getattr(f, "pool_gen", self._gen) == self._gen
+                for _k, f, _c, _s, e in failed)
+            if not stale:
+                print(f"[pcollect] {len(failed)} chunk(s) failed ({failed[0][4]!r}); "
+                      f"{'rebuilding pool + ' if broken else ''}"
+                      f"retry {attempt}/{len(self._RETRY_BACKOFFS)} after {wait}s", flush=True)
+                gc.collect()
+                if self._sleep_or_stop(wait):
+                    raise CollectorStopped()
             if broken:
+                self._rebuild()
+            futs = [(k, self._submit(self._last_blob, chunk, seed), chunk, seed)
+                    for k, _f, chunk, seed, _e in failed]
+            failed = []
+            for k, fut, chunk, seed in futs:
                 try:
-                    self._ex.shutdown(wait=False, cancel_futures=True)
-                except Exception:                      # noqa: BLE001 -- a dead pool may refuse
-                    pass
-                self._ex = self._new_executor()
-            try:
-                return self._ex.submit(_collect_chunk, self._last_blob, chunk, seed).result()
-            except Exception as e:                     # noqa: BLE001
-                err = e
-        raise err                                      # exhausted the backoff -> let the run restart
+                    out.append((k, fut.result()))
+                except Exception as e:                 # noqa: BLE001
+                    failed.append((k, fut, chunk, seed, e))
+        if failed:
+            raise failed[0][4]                         # backoff exhausted: the session ends
+        return out
 
     def collect(self, m, specs: list, it: int) -> list:
         """Synchronous submit+gather: play every spec with the CURRENT weights of

@@ -75,57 +75,84 @@ def test_pipelined_run_completes_with_full_game_accounting():
     assert int(re.search(r"T=(\d+)", status).group(1)) > 100
 
 
-def test_gather_rebuilds_a_poisoned_pool(monkeypatch):
-    """A worker death (e.g. Windows WinError 1450 mid-send) poisons the whole
-    ProcessPoolExecutor: every later submit/result raises BrokenProcessPool. The
-    old retry resubmitted to the DEAD pool and re-raised, ending a 150h+ run.
-    _retry_chunk must rebuild the pool and replay the chunk instead."""
-    import pickle
+def _collector(monkeypatch, workers: int = 2, **kw):
     import time
-    import zlib
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)   # skip the backoff
+    cfg = Config(**TINY, device="cpu", collect_workers=workers, max_decisions=200,
+                 pool_frac=0.0, seed=0)
+    return cfg, build_models(cfg), ParallelCollector(cfg, workers, **kw)
 
+
+def test_gather_rebuilds_a_poisoned_pool_once(monkeypatch):
+    """A worker death poisons the whole ProcessPoolExecutor: every chunk in flight
+    raises BrokenProcessPool. gather rebuilds the pool once and replays all of them
+    on the new one."""
+    from concurrent.futures import Future
     from concurrent.futures.process import BrokenProcessPool
 
-    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)   # skip the 10s backoff
-
-    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=200,
-                 pool_frac=0.0, seed=0)
-    m = build_models(cfg)
-    pc = ParallelCollector(cfg, 2)
+    cfg, m, pc = _collector(monkeypatch)
     try:
-        specs = [{"kind": "self", "seed": 7, "idx": 0}]
-        pc.gather(pc.submit(m, specs, it=1), 1)        # happy path primes _last_blob
-
-        poisoned = pc._ex                              # simulate the worker-death poisoning
+        specs = [{"kind": "self", "seed": 7}, {"kind": "self", "seed": 8}]
+        pc.gather(pc.submit(m, specs, it=1), 2)        # happy path primes the weights
+        poisoned, gen = pc._ex, pc._gen
         poisoned.shutdown(wait=False, cancel_futures=True)
-        blob = pc._retry_chunk(specs, seed=7,
-                               err=BrokenProcessPool("simulated worker death"))
-        from fishrl.train.pcollect import _decode
-        got = _decode(blob)
-        assert pc._ex is not poisoned                  # the pool was rebuilt, not reused
-        assert got and got[0][0] == 0 and got[0][1].steps   # (idx, buffer) with real steps
+        items = []
+        for i, sp in enumerate(specs):                 # both chunks died with the pool
+            fut = Future()
+            fut.pool_gen = gen
+            fut.set_exception(BrokenProcessPool("simulated worker death"))
+            items.append((fut, [dict(sp, idx=i)], 7 + i))
+        bufs = pc.gather(items, 2)
+        assert pc._ex is not poisoned and pc._gen == gen + 1     # one rebuild for both
+        assert all(b.steps for b in bufs)
     finally:
         pc.close()
 
 
-def test_retry_chunk_honors_stop_during_backoff(monkeypatch):
-    """A stop requested while a resource storm holds the collector in recovery must
-    break out promptly (CollectorStopped), not wait out the whole backoff -- that is
-    what makes the End-session button work during a WinError 1450 storm."""
-    import time
+def test_submit_rebuilds_a_pool_that_died_idle(monkeypatch):
+    cfg, m, pc = _collector(monkeypatch)
+    try:
+        specs = [{"kind": "self", "seed": 7}]
+        pc.gather(pc.submit(m, specs, it=1), 1)
+        dead = pc._ex
+        dead._broken = "a worker was killed between iterations"
+        bufs = pc.gather(pc.submit(m, specs, it=2), 1)
+        assert pc._ex is not dead and bufs[0].steps
+    finally:
+        pc.close()
 
-    from concurrent.futures.process import BrokenProcessPool
+
+def test_retry_honors_stop_during_backoff(monkeypatch):
+    """A stop requested while a resource storm holds the collector in recovery must
+    break out promptly (CollectorStopped), not wait out the whole backoff."""
+    from concurrent.futures import Future
 
     from fishrl.train.pcollect import CollectorStopped
 
-    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)   # backoff must not gate the test
-
-    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=100, pool_frac=0.0, seed=0)
-    pc = ParallelCollector(cfg, 2, should_stop=lambda: True)    # stop is already requested
+    cfg, m, pc = _collector(monkeypatch, should_stop=lambda: True)   # stop already requested
     try:
+        fut = Future()
+        fut.set_exception(MemoryError("storm"))
         with pytest.raises(CollectorStopped):
-            pc._retry_chunk([{"kind": "self", "seed": 0, "idx": 0}], seed=0,
-                            err=BrokenProcessPool("storm"))
+            pc.gather([(fut, [{"kind": "self", "seed": 0, "idx": 0}], 0)], 1)
+    finally:
+        pc.close()
+
+
+def test_a_game_that_raises_comes_back_empty_with_its_traceback(monkeypatch):
+    """A game that raises in a worker would raise again on every replay of its seed.
+    The chunk's other games still arrive; the failed one is an empty buffer and its
+    spec and traceback are handed to the trainer."""
+    cfg, m, pc = _collector(monkeypatch)
+    try:
+        specs = [{"kind": "self", "seed": 7},
+                 {"kind": "scenario", "name": "no_such_scenario", "seed": 9}]
+        bufs = pc.gather(pc.submit(m, specs, it=1), 2)
+        assert bufs[0].steps and not bufs[1].steps and not bufs[1].games
+        fails = pc.pop_failures()
+        assert len(fails) == 1 and fails[0]["spec"]["name"] == "no_such_scenario"
+        assert "Traceback" in fails[0]["error"]
+        assert pc.pop_failures() == []
     finally:
         pc.close()
 

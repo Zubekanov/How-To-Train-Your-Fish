@@ -136,6 +136,48 @@ def test_league_every_spaces_past_self_snapshots(tmp_path):
 
 
 @slow
+def test_report_save_pairs_the_policy_with_the_previous_reports(tmp_path):
+    """The eval panel plays a checkpoint's `models` against its `frozen`. A
+    report-time save therefore carries the PREVIOUS report's policy as the anchor,
+    and a run resumed from it goes on from the anchor the saving run rolled to."""
+    latest = ckpt.latest_path(str(tmp_path))
+    cfg = _cfg(iters=2, seed=5, report_every_seconds=0.0, report_winrate_games=0)
+    train(cfg, build_models(cfg), checkpoint_path=latest)
+    p = ckpt.load_checkpoint(latest)
+    assert p["done"] == 2 and p["frozen_it"] == 1 and p["at_report"]
+    assert any(not torch.equal(v, p["frozen"]["actor"][k])
+               for k, v in p["models"]["actor"].items())
+    policy_at_2 = p["models"]["actor"]
+
+    cfg2 = _cfg(iters=3, seed=5, report_every_seconds=0.0, report_winrate_games=0)
+    train(cfg2, build_models(cfg2), resume_path=latest, checkpoint_path=latest)
+    p = ckpt.load_checkpoint(latest)
+    assert p["done"] == 3 and p["frozen_it"] == 2
+    assert all(torch.equal(v, policy_at_2[k]) for k, v in p["frozen"]["actor"].items())
+
+
+@slow
+def test_a_collection_failure_leaves_a_checkpoint_to_resume(tmp_path, monkeypatch):
+    """When the collector gives up for good the session ends, but on a save of the
+    state at that iteration boundary, so the launcher's restart loses nothing."""
+    from fishrl.train.pcollect import ParallelCollector
+    latest = ckpt.latest_path(str(tmp_path))
+    real, calls = ParallelCollector.gather, []
+
+    def gather(self, items, n):
+        calls.append(n)
+        if len(calls) == 3:
+            raise BrokenPipeError("the inference server is gone")
+        return real(self, items, n)
+    monkeypatch.setattr(ParallelCollector, "gather", gather)
+    cfg = _cfg(iters=5, seed=5, collect_workers=1, checkpoint_every_seconds=1e9,
+               report_winrate_games=0)
+    with pytest.raises(BrokenPipeError):
+        train(cfg, build_models(cfg), checkpoint_path=latest)
+    assert ckpt.load_checkpoint(latest)["done"] == 2
+
+
+@slow
 def test_resume_continues_iteration_and_restores_state(tmp_path):
     latest = ckpt.latest_path(str(tmp_path))
     cfg = _cfg(iters=1, seed=5)

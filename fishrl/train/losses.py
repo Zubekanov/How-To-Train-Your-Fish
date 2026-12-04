@@ -17,7 +17,9 @@ def ppo_actor_loss(logp_all, action, old_logp, adv, clip):
     clipped = torch.clamp(ratio, 1 - clip, 1 + clip) * adv
     policy_loss = -torch.min(unclipped, clipped).mean()
     entropy = MaskedActor.entropy(logp_all).mean()
-    approx_kl = (old_logp - logp).mean().detach()
+    # KL(old || new) from the sampled actions as mean((r - 1) - log r): never
+    # negative, and lower variance than mean(-log r)
+    approx_kl = ((ratio - 1.0) - (logp - old_logp)).mean().detach()
     clip_frac = ((ratio - 1.0).abs() > clip).float().mean().detach()
     return policy_loss, entropy, approx_kl, clip_frac
 

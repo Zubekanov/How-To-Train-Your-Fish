@@ -143,3 +143,19 @@ def test_calib_from_sums_matches_per_batch():
     for lbl, _lo, _hi in TURN_BUCKETS:
         assert two[f"critic_n_{lbl}"] == 2 * est[f"critic_n_{lbl}"]
         assert abs(two[f"critic_brier_{lbl}"] - est[f"critic_brier_{lbl}"]) < 1e-6
+
+
+def test_a_non_finite_gradient_is_dropped_not_applied():
+    """One overflowing advantage makes the whole minibatch's actor gradient NaN. That
+    step is skipped: the actor's weights stay as they were (and finite), the other
+    minibatch and the critic still train, and the count is reported."""
+    cfg = _cfg(ppo_epochs=1, critic_epochs=1, minibatch=8)
+    torch.manual_seed(0)
+    m = build_models(cfg)
+    batch = _batch(m)
+    batch["adv"][3] = float("inf")
+    opt_a, opt_c = make_optimizers(m.actor, m.critic, cfg)
+    stats = ppo_update(batch, m.actor, m.critic, opt_a, opt_c, cfg, 0.01)
+    assert stats["dropped_steps"] == 1 and stats["n"] == 1 and stats["n_critic"] == 2
+    assert all(torch.isfinite(p).all() for p in m.actor.parameters())
+    assert all(map(lambda v: v == v, (stats["policy_loss"], stats["grad_norm_actor"])))

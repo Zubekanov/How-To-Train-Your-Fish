@@ -260,3 +260,32 @@ def test_stepless_game_keeps_columnar_backing_and_its_block():
     assert merged.columnar and len(merged) == 2 and merged.games == ["p1", "p2", "p2"]
     assert merged.compute(1.0, 1.0)["adv"].shape[0] == 2
     assert merged.release() == [3, 5]
+
+
+def test_gae_does_not_decay_across_a_forced_step():
+    # At gamma 1, a choice followed by forced steps gets the advantage it would have
+    # with those steps left out of the sequence, however many of them there are.
+    v = np.array([0.1, 0.3, -0.2, 0.4, 0.0], dtype=np.float32)
+    r = np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    forced = np.array([False, True, True, False, False])
+    adv, _ = gae(v, r, gamma=1.0, lam=0.9, forced=forced)
+    keep = ~forced
+    short, _ = gae(v[keep], r[keep], gamma=1.0, lam=0.9)
+    assert np.allclose(adv[keep], short, atol=1e-6)
+    plain, _ = gae(v, r, gamma=1.0, lam=0.9)
+    assert not np.allclose(plain[keep], short, atol=1e-3)
+
+
+def test_value_heads_keep_full_precision_under_autocast():
+    # A bf16 logit has 8 bits of mantissa; the value heads run in fp32 so nearby
+    # positions do not share one P(p1 win).
+    import torch
+    from fishrl.models.estimators import Critic
+    from fishrl.obs.encoder import CRITIC_DIM
+    torch.manual_seed(0)
+    critic = Critic(d=32, layers=1, heads=2, ctx_dim=64, hidden=(32, 32))
+    x = torch.rand(4, CRITIC_DIM)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        logit, aux = critic.forward_with_aux(x)
+        p = critic.p1_winprob(x)
+    assert logit.dtype == aux.dtype == p.dtype == torch.float32

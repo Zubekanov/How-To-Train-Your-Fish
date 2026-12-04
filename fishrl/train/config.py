@@ -83,8 +83,9 @@ class Config:
     # ── Opponent pool / PFSP (prioritized fictitious self-play) ──────────────
     # Fraction of each iteration's games the learner plays against a POOL opponent
     # (sampled from the league below) instead of mirror self-play. 0.0 -> pure
-    # self-play (original behaviour). Only the learner seat's transitions are
-    # trained; the opponent's are off-policy and never buffered.
+    # self-play (original behaviour). Against a scripted or frozen opponent only the
+    # learner seat's transitions are trained; a scenario game that rolls self-play
+    # (scenario_selfplay_frac) trains both seats.
     pool_frac: float = 0.25
     # League = scripted anchors (also the eval anchors) + a ring of frozen past-self
     # snapshots (true fictitious self-play). league_size is the past-self ring length

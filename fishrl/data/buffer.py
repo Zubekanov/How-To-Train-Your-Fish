@@ -318,7 +318,8 @@ class RolloutBuffer:
             last = idxs[-1]
             rewards[-1] = seat_outcome(winners[last], seat)
             bootstrap = values[-1] if truncated[last] else 0.0
-            a, _ret = gae(values, rewards, gamma, lam, bootstrap=bootstrap)
+            a, _ret = gae(values, rewards, gamma, lam, bootstrap=bootstrap,
+                          forced=~has_choice[idxs])
             ia = np.asarray(idxs)
             nxt, here = ia[1:], ia[:-1]
             adjacent = (nxt == here + 1) & in_pay[here] & in_pay[nxt]

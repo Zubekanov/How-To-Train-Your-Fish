@@ -109,12 +109,39 @@ def test_maybe_save_best_keeps_the_highest_maximin(tmp_path):
     assert json.load(open(bjson))["best_score"] == 0.10
     assert torch.load(bpt, weights_only=False)["tag"] == "a"                 # unchanged
 
-    # equal, or better by less than one standard error of the difference (~0.03): noise
+    # equal, or better by less than two standard errors of the difference (~0.07): noise
     assert _maybe_save_best(d, {"tag": "c"}, _row(heuristic=80, heuristic13=20)) is False
-    assert _maybe_save_best(d, {"tag": "d"}, _row(heuristic=90, heuristic13=24)) is False
-    assert _maybe_save_best(d, {"tag": "e"}, _row(heuristic=90, heuristic13=30)) is True
-    assert json.load(open(bjson))["best_score"] == 0.15
+    assert _maybe_save_best(d, {"tag": "d"}, _row(heuristic=90, heuristic13=30)) is False
+    assert _maybe_save_best(d, {"tag": "e"}, _row(heuristic=90, heuristic13=40)) is True
+    assert json.load(open(bjson))["best_score"] == 0.20
     assert torch.load(bpt, weights_only=False)["tag"] == "e"
+
+
+def test_the_stored_best_is_judged_on_its_replays(tmp_path):
+    # The panel that won the place scored 0.30; replayed on later panels' games the
+    # stored best wins 0.20. The bar a new panel must clear is the pooled replays,
+    # which sharpen with every panel, not the score that was selected for being high.
+    import torch
+    d = str(tmp_path)
+    bpt, bjson = os.path.join(d, BEST), os.path.join(d, BEST_META)
+    seen = []
+
+    def replay(path, counts):
+        seen.append((path, dict(counts)))
+        return {k: [n // 5, n] for k, n in counts.items()}
+
+    assert _maybe_save_best(d, {"tag": "a"}, _row(heuristic=160, heuristic13=60), replay) is True
+    assert seen == []                                    # nothing stored to replay yet
+    assert _maybe_save_best(d, {"tag": "b"}, _row(heuristic=160, heuristic13=54), replay) is False
+    assert seen == [(bpt, {"heuristic": 200, "heuristic13": 200})]
+    meta = json.load(open(bjson))
+    assert meta["best_score"] == 0.20 and meta["best_n"] == 200
+    assert meta["remeasured"]["heuristic13"] == [40, 200]
+    # 0.30 against 0.20 over the 400 pooled replay games: beyond two standard errors
+    assert _maybe_save_best(d, {"tag": "c"}, _row(heuristic=160, heuristic13=60), replay) is True
+    meta = json.load(open(bjson))
+    assert meta["best_score"] == 0.30 and meta["remeasured"] == {}
+    assert torch.load(bpt, weights_only=False)["tag"] == "c"
 
 
 def test_maybe_save_best_reseeds_over_a_meta_without_game_counts(tmp_path):
@@ -245,3 +272,18 @@ def test_parallel_panel_reproducible_and_wellformed(tmp_path):
         assert 0.0 <= a[k] <= 1.0
         assert a[k] == pytest.approx(b[k], abs=1e-9), f"{k} not reproducible: {a[k]} != {b[k]}"
     assert a["it"] == 3 and a["frozen_it"] == 1 and a["n"] == N
+
+
+@slow
+def test_a_panel_replays_the_stored_best_on_its_own_games(tmp_path):
+    """The stored best is the same checkpoint here, so its replay of the panel's games
+    reproduces the panel's own wins, and equal strength does not roll best.pt."""
+    cfg = Config(seed=0)
+    path = str(tmp_path / "latest.pt")
+    _write_ckpt(path, cfg)
+    kw = dict(n_games=8, max_workers=3, max_decisions=30, save_best=True)
+    assert parallel_panel(path, **kw)["new_best"] is True
+    r = parallel_panel(path, **kw)
+    assert r["new_best"] is False
+    meta = json.load(open(str(tmp_path / BEST_META)))
+    assert meta["remeasured"] == r["fresh"]

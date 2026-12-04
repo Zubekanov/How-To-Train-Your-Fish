@@ -39,6 +39,11 @@ def hand_key(o, owner: str) -> tuple:
     return card_key(o) + (opp in (o.known_by or ()),)
 
 
+def stack_targets(g) -> set:
+    """Ids of everything an object on the stack targets."""
+    return {t.get("id") for so in g.stack for t in (so.targets or ())}
+
+
 def target_key(g, iid) -> tuple:
     """Interchangeability key for a spell target: two permanents are the same target
     when one player controls both, they are identical cards (card_key), and neither
@@ -52,7 +57,7 @@ def target_key(g, iid) -> tuple:
     atk = g.combat.attackers or {}
     if iid in atk or any(iid in info.get("blockers", ()) for info in atk.values()):
         return ("iid", iid)
-    if any(t.get("id") == iid for so in g.stack for t in (so.targets or ())):
+    if iid in stack_targets(g):
         return ("iid", iid)
     return (pid,) + card_key(g.objects[iid])
 
@@ -70,6 +75,11 @@ def single_keys(g, pend, items: list) -> list | None:
         return [card_key(obj[iid]) for iid in items]
     if t == "put_from_hand":
         return [hand_key(obj[iid], pend.player) for iid in items]
+    if t == "order_triggers":             # the same trigger from identical cards
+        return [(tr.get("text"), bool(tr.get("needs_target")))
+                + (card_key(obj[tr["source"]]) if tr.get("source") in obj
+                   else ("id", tr.get("stack_id")))
+                for tr in items]
     return None
 
 

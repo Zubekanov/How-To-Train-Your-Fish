@@ -32,11 +32,14 @@ from concurrent.futures import ProcessPoolExecutor
 # The score is measured on the panel's FRESH games only -- the ones the evaluated
 # checkpoint itself just played. Harvested training-window games sharpen the published
 # curves but were played by earlier policies, so they say nothing about this file.
-# best.pt rolls only when the score beats the stored one by more than one standard
-# error of the difference: the maximum over many ~100-game panels otherwise drifts
-# up on noise alone and "best" ends up naming the luckiest panel.
+# The stored best is judged the same way, on games it did not win its place with:
+# every panel replays best.pt on the panel's own games (same seeds and counts), and
+# best.json pools those replays per anchor (`remeasured`). Its `best_score` is the
+# maximin of that pool, so the bar is the incumbent's measured strength, not the
+# luckiest of many ~100-game panels. best.pt rolls when a panel's score beats it by
+# more than two standard errors of the difference.
 # best.pt is a full, resume-able checkpoint (same schema as latest.pt); best.json
-# records the winning panel, its `best_score` and the games behind it (`best_n`).
+# records the winning panel, `best_score` and the games behind it (`best_n`).
 BEST, BEST_META = "best.pt", "best.json"
 
 # Per-worker globals, populated by _init in each subprocess (set once, reused across tasks).
@@ -253,26 +256,41 @@ def best_score(r: dict) -> tuple:
 
 
 def beats(score: float, n: int, prev: float, prev_n: int) -> bool:
-    """Whether `score` (over n games) exceeds `prev` (over prev_n) by more than one
-    standard error of the difference of the two rates."""
+    """Whether `score` (over n games) exceeds `prev` (over prev_n) by more than two
+    standard errors of the difference of the two rates."""
     se = (score * (1.0 - score) / max(n, 1) + prev * (1.0 - prev) / max(prev_n, 1)) ** 0.5
-    return score > prev + se
+    return score > prev + 2.0 * se
 
 
-def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict) -> bool:
+def _write_meta(meta_path: str, meta: dict) -> None:
+    from fishrl.train.checkpoint import replace_with_retry
+    tmp = meta_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f, indent=2)
+    replace_with_retry(tmp, meta_path)                # Windows: tolerate a monitor read
+
+
+def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool:
     """If this panel's maximin score (see best_score) beats the stored best by more
     than the noise (see beats), persist the *evaluated* payload to best.pt and record
     the panel in best.json. Returns True iff a new best was written.
 
+    `replay(best_path, counts)` plays the stored best over this panel's games and
+    returns its {anchor: [wins, games]} (None when best.pt cannot be played). The
+    result is pooled into best.json's `remeasured`, and the stored `best_score` /
+    `best_n` become the maximin of that pool: the score that won the place is used
+    only until the first replay.
+
     Saves the in-memory `payload` (the checkpoint we just evaluated) rather than re-reading
-    latest.pt -- the trainer overwrites latest.pt every ~15 min and a panel takes ~90s, so a
-    file copy could capture a *different* checkpoint than the one that earned this win-rate.
+    latest.pt -- the trainer overwrites latest.pt every ~15 min and a panel takes minutes, so
+    a file copy could capture a *different* checkpoint than the one that earned this win-rate.
     best.json (atomic write) is the source of truth for the threshold; a missing/corrupt file
     means "no best yet", so the first successful panel always seeds it, as does a
     best.json without a `best_score` / `best_n` (written under an earlier rule)."""
     from fishrl.train.checkpoint import save_checkpoint
 
     meta_path = os.path.join(ckpt_dir, BEST_META)
+    best_path = os.path.join(ckpt_dir, BEST)
     prev = None
     if os.path.exists(meta_path):
         try:
@@ -283,18 +301,73 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict) -> bool:
     score, low_anchor, n = best_score(r)
     if n == 0:
         return False
-    if (prev is not None and prev.get("best_n")
-            and not beats(score, n, float(prev["best_score"]), int(prev["best_n"]))):
-        return False
+    if prev is not None and prev.get("best_n"):
+        again = (replay(best_path, {k: wn[1] for k, wn in r["fresh"].items()})
+                 if replay is not None and os.path.exists(best_path) else None)
+        if again:
+            pool = prev.get("remeasured") or {}
+            for k, (w, g) in again.items():
+                e = pool.setdefault(k, [0, 0])
+                e[0] += int(w)
+                e[1] += int(g)
+            p_score, p_low, p_n = best_score({"fresh": pool})
+            prev.update(remeasured=pool, best_score=p_score, best_low_anchor=p_low,
+                        best_n=p_n)
+            _write_meta(meta_path, prev)
+        if not beats(score, n, float(prev["best_score"]), int(prev["best_n"])):
+            return False
 
-    save_checkpoint(os.path.join(ckpt_dir, BEST), payload)
-    tmp = meta_path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({**r, "best_score": score, "best_low_anchor": low_anchor, "best_n": n,
-                   "best_metric": "maximin-scripted-anchors-fresh"}, f, indent=2)
-    from fishrl.train.checkpoint import replace_with_retry
-    replace_with_retry(tmp, meta_path)                # Windows: tolerate a monitor read
+    save_checkpoint(best_path, payload)
+    _write_meta(meta_path, {**r, "best_score": score, "best_low_anchor": low_anchor,
+                            "best_n": n, "remeasured": {},
+                            "best_metric": "maximin-scripted-anchors-fresh"})
     return True
+
+
+def _submit_anchors(ex, counts: dict, workers: int) -> dict:
+    """The scripted-anchor games ({anchor: games}) onto `ex`: {anchor: [futures of wins]}.
+    Seeds and chunking depend only on the counts and the worker count, so two
+    checkpoints given the same arguments play the same games."""
+    return {
+        "random":   [ex.submit(_task_random, s, c, SEED_RANDOM)
+                     for s, c in _chunks(counts["random"], workers)],
+        "attacker": [ex.submit(_task_attacker, s, c, SEED_ATTACKER)
+                     for s, c in _even_chunks(counts["attacker"], workers)],
+        "heuristic": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC)
+                      for s, c in _chunks(counts["heuristic"], workers)],
+        "heuristic11": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC11, "heuristic_1_1")
+                        for s, c in _chunks(counts["heuristic11"], workers)],
+        "heuristic12": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC12, "heuristic_1_2")
+                        for s, c in _chunks(counts["heuristic12"], workers)],
+        "heuristic13": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC13, "heuristic_1_3")
+                        for s, c in _chunks(counts["heuristic13"], workers)],
+    }
+
+
+def replay_anchors(ckpt_path: str, counts: dict, workers: int, max_decisions: int,
+                   affinity: str = "") -> dict | None:
+    """{anchor: [wins, games]} of the checkpoint at `ckpt_path` over the scripted-anchor
+    games a panel with these counts plays. None when the file does not load or was
+    written under another observation layout (its policy cannot read today's games)."""
+    from fishrl.obs.encoder import LAYOUT_ID
+    from fishrl.train.checkpoint import load_checkpoint
+    from fishrl.train.pcollect import parse_affinity
+    try:
+        pl = load_checkpoint(ckpt_path, map_location="cpu")
+    except Exception as e:                            # noqa: BLE001 -- an unreadable best is no best
+        print(f"[eval] {ckpt_path} did not load ({e!r}); not replayed", flush=True)
+        return None
+    if pl.get("config", {}).get("layout_id") != LAYOUT_ID:
+        return None
+    ex = ProcessPoolExecutor(max_workers=workers, initializer=_init,
+                             initargs=(pl["config"], pl["models"], pl["frozen"], max_decisions,
+                                       parse_affinity(affinity)))
+    try:
+        futs = _submit_anchors(ex, counts, workers)
+        return {k: [int(sum(f.result() for f in futs[k])), int(counts[k])]
+                for k in HARVEST_ANCHORS}
+    finally:
+        ex.shutdown(wait=True)
 
 
 def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None = None,
@@ -314,9 +387,10 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     -- more samples, not a cheaper panel. Consumers see one number per anchor either
     way. No harvest -> plain full-target panel, the historic behaviour.
 
-    When `save_best`, also roll best.pt (see best_score / beats: the MAXIMIN anchor
-    win-rate over this panel's fresh games, by more than the noise) next to the
-    checkpoint; the returned dict carries `new_best` (bool)."""
+    When `save_best`, also replay the stored best.pt over this panel's anchor games
+    and roll it (see best_score / beats: the MAXIMIN anchor win-rate over this panel's
+    fresh games, against the stored best's replays, by more than the noise) next to
+    the checkpoint; the returned dict carries `new_best` (bool)."""
     import torch  # noqa: F401  (ensure torch import cost is paid in the parent too)
 
     from fishrl.train.checkpoint import load_checkpoint
@@ -346,19 +420,7 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
                              initargs=(cfg_dict, pl["models"], pl["frozen"], max_decisions,
                                        parse_affinity(affinity)))
     try:
-        futs = {
-            "random":   [ex.submit(_task_random, s, c, SEED_RANDOM)
-                         for s, c in _chunks(plan["random"][0], workers)],
-            "attacker": [ex.submit(_task_attacker, s, c, SEED_ATTACKER)
-                         for s, c in _even_chunks(plan["attacker"][0], workers)],
-            "heuristic": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC)
-                          for s, c in _chunks(plan["heuristic"][0], workers)],
-            "heuristic11": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC11, "heuristic_1_1")
-                            for s, c in _chunks(plan["heuristic11"][0], workers)],
-            "heuristic12": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC12, "heuristic_1_2")
-                            for s, c in _chunks(plan["heuristic12"][0], workers)],
-            "heuristic13": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC13, "heuristic_1_3")
-                            for s, c in _chunks(plan["heuristic13"][0], workers)],
+        futs = _submit_anchors(ex, {k: plan[k][0] for k in HARVEST_ANCHORS}, workers) | {
             "frozen_a": [ex.submit(_task_match, True, c, SEED_FROZEN_A + s) for s, c in fch],
             "frozen_b": [ex.submit(_task_match, False, c, SEED_FROZEN_B + s) for s, c in fch],
         }
@@ -406,7 +468,11 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
         agg = {k: sum(c.get(k, 0) for c in seat_counts) for k in seat_counts[0]}
         r["seat"] = seat_diag_rates(agg)
     if save_best:
-        r["new_best"] = _maybe_save_best(os.path.dirname(os.path.abspath(ckpt_path)), pl, r)
+        r["new_best"] = _maybe_save_best(
+            os.path.dirname(os.path.abspath(ckpt_path)), pl, r,
+            replay=lambda path, counts: replay_anchors(path, counts, workers, max_decisions,
+                                                       affinity))
+        r["took_s"] = time.perf_counter() - t0        # the stored best's replay included
     return r
 
 

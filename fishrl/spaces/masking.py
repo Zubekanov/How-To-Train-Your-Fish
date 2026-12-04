@@ -17,8 +17,9 @@ oscillation is a counted decision with zero game progress):
     paying, so cancelling would hand the card back for free). ``choose_targets``
     is always mandatory-count, so the agent simply picks.
 
-Mana abilities are offered only inside a payment: mana floated at priority empties
-with the step, and the pay mask offers every source a cost can use.
+Mana is made inside a payment, where the pay mask offers every source a cost can
+use. At priority the one exception is a source an opposing spell or ability targets
+(`_mana_from_targeted`): floating its mana, or sacrificing it, answers the spell.
 
 Priority/pay legality is read from :func:`state.current_view` (which already
 refines play/cycle/ability timing for the viewer); decision legality is read from
@@ -36,7 +37,8 @@ from fishrl.forgetful_fish.state import (
     _is_land, change_relevant, current_view, land_mana_color,
 )
 from fishrl.spaces import action_space as A
-from fishrl.spaces.candidates import card_key, hand_key, single_keys, single_list
+from fishrl.spaces.candidates import (card_key, hand_key, single_keys, single_list,
+                                      stack_targets)
 
 # ── memoized text-pure engine helpers ────────────────────────────────────────────
 # `land_mana_color` (regex over type_line/oracle_text) and `_is_land` (str.lower +
@@ -93,6 +95,7 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
 
     if t == "priority":
         _priority_mask(g, viewer, m)
+        _mana_from_targeted(g, viewer, m)
         _dedupe_equivalent(g, viewer, m)
     elif t == "pay":
         _pay_mask(g, viewer, ctx, m)
@@ -121,7 +124,8 @@ def atomic_mask(g, viewer: str, text_change_mode: str = "guided") -> np.ndarray:
         items = single_list(g, pend)
         _single_pick_mask(items, m, allow_none=True, keys=single_keys(g, pend, items))
     elif t in ("name_card", "order_triggers"):
-        _single_pick_mask(single_list(g, pend), m, allow_none=False)
+        items = single_list(g, pend)
+        _single_pick_mask(items, m, allow_none=False, keys=single_keys(g, pend, items))
     return m
 
 
@@ -133,12 +137,15 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     reward) over a distinction that does not exist, and left their advantages to
     noise. A cycled card also keys on whether the opponent knows it (hand_key). A
     played card does not: the engine credits a play to the copy the opponent knew
-    (`_reconcile_played_name`), so either copy leaves the same knowledge behind."""
+    (`_reconcile_played_name`), so either copy leaves the same knowledge behind. A
+    permanent that something on the stack targets is not its untargeted twin: tapping
+    or sacrificing the one about to be removed is a different play."""
     me = g.players[viewer]
     obj = g.objects
     pkeys = [card_key(obj[iid]) for iid in me.hand[:A.HAND]]
     ckeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
-    bkeys = [card_key(obj[iid]) for iid in me.battlefield[:A.BF]]
+    targeted = stack_targets(g)
+    bkeys = [card_key(obj[iid]) + (iid in targeted,) for iid in me.battlefield[:A.BF]]
     for fam, keys in (("PLAY_HAND", pkeys), ("PLAY_HAND_ALT", pkeys), ("CYCLE_HAND", ckeys)):
         seen = set()
         for i, k in enumerate(keys):
@@ -282,14 +289,40 @@ def _mana_options(g, viewer: str, exclude_iid):
         o = g.objects.get(iid)
         if o is None or o.tapped:
             continue
+        land_u = False
         if _is_land_tl(o.type_line):
-            opts.append((iid, ("tap_land", None), _land_color(o), 1))
+            sym = _land_color(o)
+            opts.append((iid, ("tap_land", None), sym, 1))
+            land_u = sym == "U"
         for idx, ab in enumerate(PERMANENT_ABILITIES.get(o.name, [])):
             if idx >= A.ABIL_SLOTS:           # ability id the action space can't reach
                 continue
+            if land_u and ab["adds"] == 1 and not ab["sac"] and not ab["cost"]:
+                continue                      # "{T}: Add {U}" on a land is its land tap
             if ab["adds"] and not (ab["tap"] and o.tapped):   # an available mana ability
                 opts.append((iid, ("activate", idx), "U", ab["adds"]))
     return opts
+
+
+def _mana_from_targeted(g, viewer: str, m) -> None:
+    """At priority, a mana source that an opposing spell or ability targets may be
+    tapped or sacrificed for mana: the mana floats until the step ends, and a
+    sacrificed target leaves the spell with none."""
+    pend = g.pending
+    if pend is None or pend.player != viewer:
+        return
+    targeted = {t.get("id") for so in g.stack if so.controller != viewer
+                for t in (so.targets or ())}
+    if not targeted:
+        return
+    slot = {iid: i for i, iid in enumerate(g.players[viewer].battlefield)}
+    for iid, action, _sym, _amt in _mana_options(g, viewer, None):
+        if iid not in targeted:
+            continue
+        if action[0] == "tap_land":
+            m[A.aid("TAP_LAND", slot[iid])] = 1
+        else:
+            m[A.aid("ACTIVATE", slot[iid] * A.ABIL_SLOTS + action[1])] = 1
 
 
 def _source_max(opts: list) -> dict:

@@ -655,3 +655,43 @@ def test_mine_follows_the_zone_not_the_last_controller(g):
                          if r[E.F_ZONE + E.ZONE_INDEX[zone]]}
     assert mine("own_hand") == {1.0} and mine("opp_hand") == {0.0}
     assert mine("library") == {0.0} and mine("graveyard") == {0.0}
+
+
+def test_ability_on_the_stack_leaves_its_source_on_the_battlefield_token(g):
+    """An opponent's attacking Dandan with its sacrifice trigger on the stack: combat
+    bits and a target pointer land on the battlefield token, as they do for one's own."""
+    from fishrl.forgetful_fish.state import PendingDecision
+    fish = _to_bf(g, "Dandân", "p2")
+    g.active_player, g.current_step = "p2", "declare_blockers"
+    g.combat.attackers = {fish: {"target": "p1", "blockers": []}}
+    g.stack = [StackObject("t1", kind="triggered", source_instance_id=fish, controller="p2",
+                           chosen={"state_trigger": "sacrifice"})]
+    zone = lambda rows, z: [r for r in rows if r[E.F_ZONE + E.ZONE_INDEX[z]]]     # noqa: E731
+    for vec in (E.encode_observation(g, "p1"), E.encode_critic(g)):
+        rows = _rows(vec)
+        (on_bf,), (on_stack,) = zone(rows, "opp_bf"), zone(rows, "stack")
+        assert _field(on_bf, "attacking")[0] == 1.0 and _field(on_stack, "attacking")[0] == 0.0
+    spell = _to_hand(g, "Metamorphose", "p1")
+    g.combat.attackers = {}
+    g.pending = PendingDecision("choose_targets", "p1", {
+        "instance_id": spell, "name": "Metamorphose", "count": 1, "legal": [fish], "chosen": []})
+    vec = E.encode_observation(g, "p1")
+    pick = int(vec[E.OBS_INDEX + E.INDEX_FIELDS["single"][0]])
+    assert _rows(vec)[pick, E.F_ZONE + E.ZONE_INDEX["opp_bf"]] == 1.0
+
+
+def test_attacker_stays_blocked_after_its_blocker_leaves(g):
+    """A blocked attacker whose blocker has gone deals no damage. It must not look
+    like an unblocked one."""
+    fish = _to_bf(g, "Dandân", "p1")
+    g.current_step = "declare_blockers"
+    g.combat.attackers = {fish: {"target": "p2", "blockers": []}}
+
+    def blocked_bit(enc):
+        return [float(_field(r, "blocked")[0]) for r in _rows(enc()) if _field(r, "attacking")[0]]
+
+    views = (lambda: E.encode_observation(g, "p1"), lambda: E.encode_observation(g, "p2"),
+             lambda: E.encode_critic(g))
+    assert [blocked_bit(v) for v in views] == [[0.0]] * 3
+    g.combat.attackers[fish]["blocked"] = True
+    assert [blocked_bit(v) for v in views] == [[1.0]] * 3

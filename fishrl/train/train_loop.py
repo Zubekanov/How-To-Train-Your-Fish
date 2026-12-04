@@ -23,7 +23,6 @@ import torch
 
 from fishrl.data.buffer import RolloutBuffer
 from fishrl.eval.metrics import TURN_BUCKETS, TURN_MAX
-from fishrl.models import device_of
 from fishrl.models.estimators import Critic
 from fishrl.models.policy import MaskedActor
 from fishrl.obs import encoder as E
@@ -218,7 +217,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                # share of decided games, summed end turn_number, learner wr in
                # pool games vs PAST SELVES (PFSP-weighted: a training-pressure
                # gauge, not an anchor), and the policy's PLAY_ORDER choices.
-               "play_dec", "play_w", "deck_g", "turn_sum",
+               "play_dec", "play_w", "full_dec", "deck_g", "turn_sum",
                "past_g", "past_w", "cf_first", "cf_total",
                "forced_steps", "collect_s", "update_s", "book_s")
     gwin = {k: 0.0 for k in GW_KEYS}
@@ -289,16 +288,20 @@ def train(cfg: Config, models: Models | None = None, log=print,
         league.add_scenarios(cfg, scenario_names())   # weight x scenario_boost
     run_start = last_report = last_ckpt = time.perf_counter()
     report_n = 0                 # status reports emitted this run (league_every phase)
+    game_errors = 0              # games a worker returned empty after an exception
+    saved_done = -1              # iteration count of the newest save
 
     def total_elapsed() -> float:
         return elapsed_offset + (time.perf_counter() - run_start)
 
-    def _payload() -> dict:
+    def _payload(at_report: bool = False) -> dict:
         return {
             "format": ckpt.FORMAT,
             "config": _arch_record(cfg),
             "done": done, "elapsed": total_elapsed(), "frozen_it": frozen_it,
             "report_n": report_n,
+            # a report-time save: the run rolled its anchor to `models` right after it
+            "at_report": at_report,
             "warmup_done": True,
             "models": _model_state(m), "frozen": _model_state(frozen),
             "optim": {"actor": opt_actor.state_dict(), "critic": opt_critic.state_dict()},
@@ -312,11 +315,13 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "games_done": games_done,
         }
 
-    def _checkpoint(milestone: bool = False) -> None:
+    def _checkpoint(milestone: bool = False, at_report: bool = False) -> None:
+        nonlocal saved_done
         if checkpoint_path is None:
             return
-        payload = _payload()
+        payload = _payload(at_report)
         ckpt.save_checkpoint(checkpoint_path, payload)
+        saved_done = done
         if milestone:
             ckpt.save_milestone(os.path.dirname(os.path.abspath(checkpoint_path)),
                                 done, payload, cfg.keep_last_checkpoints)
@@ -450,9 +455,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
         # Full-population per-window rates (2026-08-29): decided-game deckout share,
         # mean end turn, and the mirror on-the-play winrate (n ~= mirror_dec — the
         # panel's seat-diag n=48 was the only play/draw source before this).
-        dec_games = games - int(gwin["trunc"]) - int(gwin["draw"])
-        deckout_frac = (gwin["deck_g"] / dec_games) if dec_games else nan
-        turns_mean = (gwin["turn_sum"] / games) if games else nan
+        deckout_frac = (gwin["deck_g"] / gwin["full_dec"]) if gwin["full_dec"] else nan
+        turns_mean = (gwin["turn_sum"] / full_games) if full_games else nan
         play_wr = (gwin["play_w"] / gwin["play_dec"]) if gwin["play_dec"] else nan
         fdec = (gwin["forced_steps"] / win_T) if win_T else nan
         wall = gwin["collect_s"] + gwin["update_s"] + gwin["book_s"]
@@ -668,7 +672,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
         last_report = time.perf_counter()
         if not roll:
             return
-        frozen = _snapshot(m)            # roll the anchor forward to the current policy
         # Past-self snapshot every league_every-th report: spacing widens the ring's
         # time horizon (8 x every-8th at a 15-min cadence spans ~16h instead of ~2h),
         # so PFSP hard-mode has genuinely older selves to hold the line against.
@@ -679,9 +682,13 @@ def train(cfg: Config, models: Models | None = None, log=print,
         if (len(league.selves) < cfg.league_size
                 or report_n % max(1, int(cfg.league_every)) == 0):
             league.add_snapshot(m, done)  # add this report's policy as a past-self member
-        frozen_it = done
-        _checkpoint(milestone=True)      # report-time save carries a numbered milestone
+        # The report-time save (with its numbered milestone) pairs this policy with
+        # the PREVIOUS report's: that pair is what the eval panel plays as "vs frozen
+        # self". Only then does the anchor roll forward to the current policy.
+        _checkpoint(milestone=True, at_report=True)
         last_ckpt = time.perf_counter()
+        frozen = _snapshot(m)
+        frozen_it = done
 
     # graceful shutdown: only when checkpointing is active (so eval/test callers, which set
     # no checkpoint_path, never have their signal handlers touched). Installed BEFORE warmup
@@ -755,11 +762,15 @@ def train(cfg: Config, models: Models | None = None, log=print,
             _load_model_state(m, payload["models"])
             opt_actor.load_state_dict(payload["optim"]["actor"])
             opt_critic.load_state_dict(payload["optim"]["critic"])
-            frozen = copy.deepcopy(m)
-            _load_model_state(frozen, payload["frozen"])
-            frozen = _snapshot(frozen)
             done = int(payload["done"])
-            frozen_it = int(payload.get("frozen_it", done))
+            if payload.get("at_report"):                # the anchor rolled after this save
+                frozen = _snapshot(m)
+                frozen_it = done
+            else:
+                frozen = copy.deepcopy(m)
+                _load_model_state(frozen, payload["frozen"])
+                frozen = _snapshot(frozen)
+                frozen_it = int(payload.get("frozen_it", done))
             report_n = int(payload.get("report_n", 0))
             elapsed_offset = float(payload.get("elapsed", 0.0))
             _set_rng_state(payload["rng"])
@@ -902,6 +913,23 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     stop["v"] = True
                     log(f"[stop] stop requested during collection at it={done}")
                     break
+                except Exception as e:                   # noqa: BLE001 -- re-raised below
+                    # The collector gave up (workers or the inference server are gone
+                    # for good). The models are at an iteration boundary, so the
+                    # session ends on a save of exactly this state for the launcher's
+                    # restart to resume.
+                    log(f"[collect] failed at it={done} ({e!r}); checkpointing before exit")
+                    _flush_ticks()
+                    _checkpoint()
+                    raise
+                for fail in pcol.pop_failures():
+                    game_errors += 1
+                    log(f"[collect] game skipped at it={done}: {fail['spec']} raised\n"
+                        f"{fail['error']}")
+                    if game_errors > max(4, games_done // 1000):
+                        raise RuntimeError(
+                            f"{game_errors} games raised in {games_done} played; see the "
+                            f"[collect] tracebacks above")
             else:
                 specs, metas = _pspecs(done)
                 bufs = [play_spec(sp, m.actor, mt[1], max_decisions=cfg.max_decisions,
@@ -910,7 +938,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
             buf = RolloutBuffer()
             buf.device = cfg.device if str(cfg.device).startswith("cuda") else None
             for (tag, member, lseat), gbuf in zip(metas, bufs):
-                won = gbuf.games[-1] if gbuf.games else None
+                if not gbuf.games:                      # a game a worker gave up on
+                    continue
+                won = gbuf.games[-1]
                 if tag == "mirror":
                     opp_mix["self"] += 1
                     gwin["mirror_dec"] += sum(1 for w in gbuf.games if w in ("p1", "p2"))
@@ -927,12 +957,18 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     gwin["scen_games"] += 1
                     gwin["scen_T"] += len(gbuf)
                     if won in ("p1", "p2"):
-                        league.update(member, won == "p1")
+                        # lseat holds the GAME SEED for scen metas -> the seat mode
+                        selfplay = selfplay_mode(lseat)
+                        if not selfplay:
+                            # The difficulty EMA that drives scenario sampling is the
+                            # learner's result against the scripted seat. With both
+                            # seats the learner, p1 winning measures how lopsided the
+                            # constructed position is, not how well it is played.
+                            league.update(member, won == "p1")
                         sw = scen_win.setdefault(member.name, [0, 0])
                         sw[0] += won == "p1"
                         sw[1] += 1
-                        # lseat holds the GAME SEED for scen metas -> per-mode wr
-                        mk = "scen_self" if selfplay_mode(lseat) else "scen_scr"
+                        mk = "scen_self" if selfplay else "scen_scr"
                         gwin[mk + "_g"] += 1
                         gwin[mk + "_w"] += won == "p1"
                 else:                                   # pool game vs a league member
@@ -944,20 +980,23 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             gwin["past_w"] += won == lseat
                     if member.kind in AWIN_KINDS:       # harvest: all games / strict wins
                         _harvest_count(awin[member.kind], gbuf.games, lseat)
+                full = tag != "pool_scen"
+                for w, gm in zip(gbuf.games, gbuf.meta):
+                    if gm["truncated"]:
+                        gwin["trunc"] += 1
+                    elif w is None:
+                        gwin["draw"] += 1
+                    elif full:                             # decided full game
+                        gwin["full_dec"] += 1
+                        gwin["deck_g"] += bool(gm.get("deckout"))   # by empty-library draw
+                    if full:
+                        gwin["turn_sum"] += gm.get("turns", 0)     # game pace (end turn_number)
                 buf.merge(gbuf)
             fill_critic_values(buf, m.critic)
-            # Window game telemetry from the merged buffer: how games ended (buf.meta),
-            # forced-decision dilution (1-legal-action steps), collect wall-clock.
+            # Window game telemetry from the merged buffer: game count, PLAY_ORDER
+            # choices, forced-decision dilution (1-legal-action steps), collect wall-clock.
             gwin["games"] += len(buf.games)
             games_done += len(buf.games)
-            for w, gm in zip(buf.games, buf.meta):
-                if gm["truncated"]:
-                    gwin["trunc"] += 1
-                elif w is None:
-                    gwin["draw"] += 1
-                elif gm.get("deckout"):                    # decided by empty-library draw
-                    gwin["deck_g"] += 1
-                gwin["turn_sum"] += gm.get("turns", 0)     # game pace (end turn_number)
             if len(buf):
                 # The policy's own PLAY_ORDER choices, full population (the eval-side
                 # choose_first_frac reads the same decision from fresh diag games only).
@@ -993,6 +1032,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
             ppo_stats = ppo_update(batch, m.actor, m.critic, opt_actor, opt_critic, cfg, ent,
                                    it=done)
             ppo_stats["lr_scale"] = lr_s
+            if ppo_stats["dropped_steps"]:
+                log(f"[update] it={done}: {ppo_stats['dropped_steps']} optimizer step(s) "
+                    f"dropped for a non-finite gradient")
             iter_update_s = time.perf_counter() - t_update
             gwin["update_s"] += iter_update_s
             for k in KEYS:
@@ -1039,21 +1081,25 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 apath = ckpt.save_archive(
                     os.path.dirname(os.path.abspath(checkpoint_path)), done, _payload())
                 log(f"[archive] saved {apath} at it={done}")
-            if checkpoint_path is not None and \
+            if time.perf_counter() - last_report >= cfg.report_every_seconds:
+                emit()                                   # saves the state with its milestone
+            elif checkpoint_path is not None and \
                     time.perf_counter() - last_ckpt >= cfg.checkpoint_every_seconds:
                 _checkpoint()                            # cheap state save, no eval
                 last_ckpt = time.perf_counter()
-            if time.perf_counter() - last_report >= cfg.report_every_seconds:
-                emit()
         _flush_ticks()                                   # whatever is buffered, out to disk
+        # Nothing has changed since a save at this iteration with no window open (a
+        # report just ran): that save, with its anchor pair, stays the newest.
+        fresh = win_iters == 0 and saved_done == done
         if stop["v"]:                                    # signal: cheap save, skip eval
             if win_iters > 0:
                 emit(final=True, roll=False)             # never drop the open window
-            _checkpoint()
+            if not fresh:
+                _checkpoint()
             log(f"[stop] signal received; checkpointed at it={done}")
         elif win_iters > 0:                              # cap/budget reached: final report
             emit(final=True)
-        elif checkpoint_path is not None:
+        elif not fresh:
             _checkpoint()
     finally:
         if pcol is not None:
@@ -1061,16 +1107,3 @@ def train(cfg: Config, models: Models | None = None, log=print,
         for sig, h in prev_handlers.items():
             signal.signal(sig, h)
     return m
-
-
-def policy_callable(models: Models):
-    """Sampled masked policy for evaluation."""
-    dev = device_of(models.actor)
-
-    def act(obs):
-        x = torch.as_tensor(obs["observation"], dtype=torch.float32).unsqueeze(0).to(dev)
-        m = torch.as_tensor(obs["action_mask"], dtype=torch.float32).unsqueeze(0).to(dev)
-        with torch.no_grad():
-            logp = models.actor.log_probs(x, m)[0]
-        return int(torch.multinomial(logp.exp(), 1))     # sample (argmax is degenerate)
-    return act

@@ -157,7 +157,7 @@ def test_pay_mask_required_source_may_use_smaller_option():
     _pay_pending(g, {"U": 2}, 0)
     m = M.atomic_mask(g, "p1")
     assert m[A.aid("TAP_LAND", 0)] == 1              # Temple tap-for-one: completable now
-    assert m[A.aid("ACTIVATE", 0)] == 1              # same option via the ability menu
+    assert m[A.aid("ACTIVATE", 0)] == 0              # its "{T}: Add {U}" is that same tap
     assert m[A.aid("ACTIVATE", 1)] == 1              # the sacrifice stays on offer too
     assert m[A.aid("TAP_LAND", 1)] == 1              # and the Island
 
@@ -317,7 +317,59 @@ def test_discard_offers_one_of_identical_hand_cards():
     g.players["p1"].hand.extend(ids)
     b = CompoundBuilder(g, "p1", "discard", {"count": 2})
     m = b.mask()
-    assert [int(m[A.aid("PICK_A", i)]) for i in range(3)] == [1, 0, 1]
+    assert [int(m[A.aid("PICK_A", i)]) for i in range(3)] == [1, 0, 0]   # Ponder comes second
     b.order.append(ids[0])                       # first Island discarded
     m = b.mask()
     assert [int(m[A.aid("PICK_A", i)]) for i in range(3)] == [0, 1, 1]
+
+
+def _opposing_spell_targeting(g, iid):
+    from fishrl.forgetful_fish.state import StackObject
+    spell = _obj(g, "Metamorphose", pid="p2")
+    g.stack = [StackObject("s1", kind="spell", source_instance_id=spell, controller="p2",
+                           targets=[{"type": "object", "id": iid}])]
+    g.pending = PendingDecision(type="priority", player="p1")
+
+
+def test_targeted_permanent_is_not_merged_with_its_twin():
+    """Two Surgical Bays, the second targeted by an opposing spell: activating the
+    targeted one (drawing before it is removed) is its own action."""
+    g = _game()
+    _put(g, "The Surgical Bay", "Land")
+    bay = _put(g, "The Surgical Bay", "Land")
+    for _ in range(2):
+        _put(g, "Island", "Basic Land - Island")
+    g.pending = PendingDecision(type="priority", player="p1")
+    draw = lambda slot: int(M.atomic_mask(g, "p1")[A.aid("ACTIVATE", slot * A.ABIL_SLOTS + 1)])  # noqa: E731
+    assert [draw(0), draw(1)] == [1, 0]
+    _opposing_spell_targeting(g, bay)
+    assert [draw(0), draw(1)] == [1, 1]
+
+
+def test_targeted_mana_source_may_be_used_at_priority():
+    """Svyelunite Temple targeted by an opposing spell: tapping it floats its mana and
+    sacrificing it leaves the spell without a target. An untargeted source stays a
+    payment-only action."""
+    g = _game()
+    temple = _put(g, "Svyelunite Temple", "Land")
+    _put(g, "Island", "Basic Land - Island")
+    _opposing_spell_targeting(g, temple)
+    m = M.atomic_mask(g, "p1")
+    legal = sorted(A.decode(int(a)) for a in np.flatnonzero(m))
+    assert legal == [("ACTIVATE", 1), ("PASS", 0), ("TAP_LAND", 0)]
+    from fishrl.env.apply import apply_atomic
+    assert apply_atomic(g, "p1", A.aid("ACTIVATE", 1))
+    assert g.players["p1"].mana_pool.get("U") == 2 and temple in g.graveyard
+    assert g.pending.type == "priority" and g.pending.player == "p1"
+
+
+def test_identical_triggers_are_ordered_once():
+    g = _game()
+    fish = [_put(g, "Dandân", "Creature - Fish") for _ in range(2)]
+    other = _put(g, "Halimar Depths", "Land")
+    trig = lambda k, src, text: {"stack_id": f"t{k}", "source": src, "text": text,     # noqa: E731
+                                 "needs_target": False}
+    g.pending = PendingDecision(type="order_triggers", player="p1", context={"triggers": [
+        trig(0, fish[0], "sacrifice"), trig(1, fish[1], "sacrifice"), trig(2, other, "look")]})
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("PICK_SINGLE", k)]) for k in range(3)] == [1, 0, 1]

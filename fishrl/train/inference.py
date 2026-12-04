@@ -17,9 +17,10 @@ word; x86 store ordering makes payload-then-state safe) polled by the server;
 weights arrive over a control pipe once per iteration — the SAME pre-pickled
 blob the workers get, pushed and ACKed in ``ParallelCollector.submit`` before
 any of that iteration's games start, so served forwards are never staler than
-the worker-local path they replace. On any server timeout the worker falls
-back to its local nets (weights are still shipped to workers regardless), so
-a dead server degrades throughput, never a run.
+the worker-local path they replace. On a server timeout the worker finishes
+its games on its local nets (weights are still shipped to workers regardless).
+A server that is gone fails the next weight push in the trainer, which saves a
+checkpoint and exits for the launcher to resume with a new server.
 
 Sampling stays in the workers (same per-chunk torch RNG streams as before);
 the served log-probs come from the update device, which makes the stored

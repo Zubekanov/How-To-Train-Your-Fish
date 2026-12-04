@@ -78,7 +78,7 @@ CARD_FIELDS, CARD_F = _layout([
     ("tapped", 1), ("entered", 1), ("mine", 1), ("phased", 1), ("known", 1),
     # written per token
     ("zone", N_ZONES), ("opp_knows", 1),
-    ("attacking", 1), ("blocking", 1), ("atk_id", L_COMBAT), ("blocks", L_COMBAT),
+    ("attacking", 1), ("blocking", 1), ("blocked", 1), ("atk_id", L_COMBAT), ("blocks", L_COMBAT),
     ("focus", 1),
     ("stk_kind", len(STACK_KINDS)), ("stk_mode", len(MODE_VOCAB)), ("stk_id", L_STACK),
     ("stk_tgt_player", 2), ("stk_mine", 1), ("tgt_by", L_STACK),
@@ -413,8 +413,8 @@ _ZONE_MINE = {"own_hand": 1.0, "own_bf": 1.0, "opp_hand": 0.0, "opp_bf": 0.0,
 
 class _Packer:
     """Append zones' tokens into the fixed token array, remembering where each card
-    landed (first placement wins, so a permanent maps to its battlefield token rather
-    than the stack token of its own activated ability)."""
+    landed. A card maps to the token of the zone it is in: an ability on the stack is
+    packed without an id, so its source keeps its own battlefield or graveyard token."""
 
     def __init__(self, rows: np.ndarray, viewer: str):
         self.rows = rows
@@ -484,7 +484,8 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
     pk.zone("own_hand", me.hand, [obj[i] for i in me.hand])
     pk.zone("own_bf", me.battlefield, [obj[i] for i in me.battlefield])
     top = g.stack[::-1][:L_STACK]                     # top of the stack first
-    stack_base = pk.zone("stack", [s.source_instance_id for s in top],
+    stack_base = pk.zone("stack",
+                         [s.source_instance_id if s.kind == "spell" else None for s in top],
                          [obj.get(s.source_instance_id) for s in top])
     n_stack = pk.n - stack_base
     pend = g.pending
@@ -561,6 +562,8 @@ def _encode(g, viewer: str, actor: bool, out: np.ndarray, builder_progress: floa
         r = where.get(aid)
         if r is not None:
             rows[r, F["attacking"]] = 1.0
+            # stays blocked after its blockers leave combat, and then deals no damage
+            rows[r, F["blocked"]] = float(bool(info.get("blocked") or info.get("blockers")))
             if li < L_COMBAT:
                 rows[r, F["atk_id"] + li] = 1.0
         for bid in info.get("blockers", ()):

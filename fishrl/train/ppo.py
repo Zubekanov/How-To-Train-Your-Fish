@@ -79,8 +79,14 @@ def _fn(module, name: str, cfg):
         # along) vary every iteration, and each token-bucket width compiles once.
         # Matmul shape padding guards on batch-size thresholds (129, 513), so a
         # size crossing one recompiled (~20 s); off.
+        import torch._dynamo.config as dynamo_config
         import torch._inductor.config as inductor_config
         inductor_config.shape_padding = False
+        # Each token width compiles a general graph, one for a batch of 1 and one for
+        # a batch equal to the width (one-off pauses of 10-25 s the first time each
+        # occurs). All of them must stay cached: past the limit a new shape runs
+        # uncompiled from then on.
+        dynamo_config.cache_size_limit = max(dynamo_config.cache_size_limit, 32)
         cache[name] = torch.compile(f, dynamic=True)
     return cache[name]
 
@@ -122,6 +128,19 @@ def _plan(lengths: np.ndarray, minibatch: int, buckets: tuple, rng) -> list:
             for part in np.array_split(perm, k)]
 
 
+def _clip_step(opt, params: list, clip: float):
+    """Clip the accumulated gradient and step. A gradient whose norm is not finite
+    (one overflowing row is enough) is dropped instead of applied: a single such
+    step would put NaN in every weight, and the next checkpoint would keep it.
+    Returns (gradient norm, 0 for a dropped step; steps dropped)."""
+    gn = torch.nn.utils.clip_grad_norm_(params, clip)
+    if not bool(torch.isfinite(gn)):
+        opt.zero_grad(set_to_none=True)
+        return torch.zeros_like(gn), 1
+    opt.step()
+    return gn.detach(), 0
+
+
 def _to_dev(a: np.ndarray, dev) -> torch.Tensor:
     """One host->device index copy per epoch (pinned, so it does not block the host
     on the GPU queue); every micro-batch is a slice of it."""
@@ -157,6 +176,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     g_n = 0
     acc_a = None
     n_a = 0
+    dropped = 0                          # optimizer steps skipped for a non-finite gradient
     for epoch in range(cfg.ppo_epochs):
         plan = _plan(lens_a, cfg.minibatch, cfg.token_buckets, rng)
         if not plan:
@@ -186,9 +206,11 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
                     sq = flat.dot(flat)
                     g_sq = sq if g_sq is None else g_sq + sq
                     g_n += 1
-            gn = torch.nn.utils.clip_grad_norm_(params_a, cfg.grad_clip_actor)
-            opt_actor.step()
-            st = torch.cat([st, gn.detach().reshape(1)])
+            gn, bad = _clip_step(opt_actor, params_a, cfg.grad_clip_actor)
+            dropped += bad
+            if bad:
+                continue
+            st = torch.cat([st, gn.reshape(1)])
             acc_a = st if acc_a is None else acc_a + st
             n_a += 1
 
@@ -270,9 +292,11 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
                     loss = loss + consist_w * cs
                     consist = consist + cs.detach()
                 loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(params_c, cfg.grad_clip_critic)
-            opt_critic.step()
-            st = torch.stack([closs, aux, consist, gn.detach()])
+            gn, bad = _clip_step(opt_critic, params_c, cfg.grad_clip_critic)
+            dropped += bad
+            if bad:
+                continue
+            st = torch.stack([closs, aux, consist, gn])
             acc_c = st if acc_c is None else acc_c + st
             n_c += 1
 
@@ -285,7 +309,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     out = {"policy_loss": v[0], "entropy": v[1], "approx_kl": v[2], "clip_frac": v[3],
            "grad_norm_actor": v[4], "critic_loss": v[5], "deckout_aux_loss": v[6],
            "critic_consist_loss": v[7], "grad_norm_critic": v[8],
-           "n": n_a, "n_critic": n_c, "choice_rows": Ma, "rows": M, "consist_pairs": n_pairs,
+           "n": n_a, "n_critic": n_c, "dropped_steps": dropped, "choice_rows": Ma, "rows": M, "consist_pairs": n_pairs,
            "gns_tr_sigma": float("nan"), "gns_g2": float("nan"), "gns_b": float("nan")}
     if g_n >= 2 and Ma > cfg.minibatch:
         e_gb2, gB2 = v[9], v[10]

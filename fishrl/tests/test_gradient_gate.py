@@ -28,25 +28,25 @@ FAMILIES = {
 
 
 def _family_tokens(obs, blocks, field):
-    """{action: token} for the legal actions of one family with distinct tokens."""
-    x, mask = obs["observation"], obs["action_mask"]
+    """{action: token} for the slots of one family that name distinct tokens. Legal or
+    not: a compound decision is built one card at a time, so only one slot of a
+    family may be legal, and the head scores every slot the index map fills."""
+    x = obs["observation"]
     idx = x[E.OBS_INDEX:E.OBS_INDEX + E.INDEX_DIM]
     f0 = E.INDEX_FIELDS[field][0]
     out, seen = {}, set()
-    for a in np.flatnonzero(mask):
-        block, local = A.decode(int(a))
-        if block not in blocks:
-            continue
-        tok = int(idx[f0 + local])
-        if tok >= 0 and tok not in seen:
-            out[int(a)] = tok
-            seen.add(tok)
+    for block in blocks:
+        for local in range(A.block(block)[1]):
+            tok = int(idx[f0 + local])
+            if tok >= 0 and tok not in seen:
+                out[A.aid(block, local)] = tok
+                seen.add(tok)
     return out
 
 
 @pytest.fixture(scope="module")
 def decisions():
-    """One real observation per family with at least two distinct candidate tokens."""
+    """One real observation per family with at least two distinct slot tokens."""
     rng = np.random.default_rng(0)
     env = FishAEC(max_decisions=1500)
     found = {}

@@ -82,7 +82,9 @@ Awaiting mirroring: library-knowledge tracking (`state.py`: `LibrarySlot.run` an
 `draw_card` / `mark_library_known` / `shuffle_library` hooks; `engine.py`:
 `complete_scry`, `_mill`, `start_fof_split`). A scry that keeps its one card on top
 no longer erases the other player's knowledge of it, and a private rearrangement
-leaves the other player knowing which cards are in the run ([6.1](#part-6)).
+leaves the other player knowing which cards are in the run ([6.1](#part-6)). Also
+`engine.py` `activate_ability(..., hold=False)`: with `hold` the activating player
+keeps priority after the ability goes on the stack, as a caster does after a cast.
 
 ---
 
@@ -874,11 +876,16 @@ Anchors are seeded per-chunk, so a panel is **reproducible for a fixed checkpoin
 
 `best.pt` is ratcheted on the **maximin over the scripted anchors, counted on the panel's fresh
 games** (harvested games were played by earlier policies, so they stay in the reported curve
-only): a panel's `best_score` is its *lowest* fresh anchor win-rate — the wr vs its hardest
-opponent, in practice the newest testbench heuristic — and best.pt rolls when that minimum
-beats the stored one by more than one standard error of the difference between the two rates.
-`best.json` records `best_score`, `best_low_anchor` and `best_n`; one written without `best_n`
-is superseded by the next panel.
+only): a panel's score is its *lowest* fresh anchor win-rate — the wr vs its hardest
+opponent, in practice the newest testbench heuristic. The stored best is scored the same way
+on games it did not win its place with: every panel replays `best.pt` over the panel's own
+anchor games (same seeds and counts) and pools the result per anchor in `best.json`
+(`remeasured`). `best_score` is the maximin of that pool and `best_n` its game count, so the
+bar is the stored checkpoint's measured strength, which sharpens with every panel, and not
+the highest of many ~100-game panels. best.pt rolls when a panel's score beats `best_score`
+by more than two standard errors of the difference between the two rates. The replay doubles
+a panel's anchor games. A `best.json` written without `best_n` is superseded by the next
+panel, and a `best.pt` of another observation layout is not replayed.
 
 ### 3.4 The harvest — why win-rates are "out of more than 100"
 
@@ -1107,8 +1114,10 @@ What a token carries that v3 rows did not:
 | Fact | v3 | v4 field |
 |---|---|---|
 | Which blocker blocks which attacker | not encoded | `atk_id` on attackers, matching `blocks` on blockers |
+| An attacker that was blocked, after its blocker left | not encoded | `blocked` (it deals no damage to the player) |
 | Which stack object targets which card | top four only, via a side pack | `stk_id` on stack tokens (depth from top, six deep), matching `tgt_by` on targets |
 | Spell vs triggered vs activated; modal choice | not encoded | `stk_kind`, `stk_mode` |
+| The permanent an ability on the stack came from | its battlefield row vanished | the source keeps its own zone's token; the ability is a separate stack token |
 | Permanent vs until-end-of-turn text change | one "altered" bit | `txt_perm`, `txt_eot` |
 | What a card reads once this turn's changes expire | not encoded | `revert_tl`, `revert_ot` |
 | Phased out | not encoded | `phased` |
@@ -1175,12 +1184,22 @@ priority, while paying, for single picks (Mystical Tutor's hidden library cards 
 name, graveyard and put-from-hand picks) and for compound picks (discard, put back,
 bottom, scry, reorder, Fact or Fiction split, attackers, blockers). A target also
 keys on its controller, and a permanent that is in combat or targeted by a stack
-object is a class of its own. Two untapped
+object is a class of its own, as a target and as a mana source. Identical triggers
+from identical sources are ordered once. A land's plain mana ability is not offered
+beside the land tap that gives the same mana. Two untapped
 Islands are one payment choice, not two: before this, payment steps offered 4.3
 legal options on average but 2.3 distinct ones, the entropy bonus rewarded spreading
 probability over identical lands, and their advantages were noise. Mystical Tutor
 was worse: all copies of a name share one candidate token, so eight Memory Lapses
 took eight times the probability of a single Day's Undoing at equal logits.
+
+**Each set is built one way** (`spaces/compound.py`). A compound pick that ends in a
+set (discards, attackers, a blocker assignment, a Fact or Fiction split) offers one
+action order per result: discards and attackers are picked in list order; a blocker
+assignment names an attacker and then at least one blocker for it, attackers in list
+order; a split assigns the cards in list order, the first to pile 1, and a copy of a
+card already in pile 2 goes to pile 2. Otherwise n! orders of the same set (or both
+labellings of one split) were distinct trajectories with the same outcome.
 
 **Which decisions reach the policy** (`env/driver.py`, `env/aec_env.py`,
 `spaces/masking.py`):
@@ -1193,9 +1212,12 @@ took eight times the probability of a single Day's Undoing at equal logits.
   where PASS is the only legal action, and a combat-step grant with no attackers and
   an empty stack. The scripted-opponent match applies the same rule, and its decision
   cap counts the learner's decisions against half the two-seat cap.
-- **Casting keeps priority**: the caster passes as its own action, so it can respond
-  to its own spell.
-- **Mana abilities** are offered while paying a cost, not at priority.
+- **Casting or activating keeps priority**: the player passes as its own action, so
+  it can respond to its own spell or ability.
+- **Mana abilities** are offered while paying a cost. At priority only a mana source
+  that an opposing spell or ability targets may be tapped or sacrificed for mana:
+  the mana floats until the step ends, and a sacrificed target leaves the spell with
+  none.
 - **Text change** (`text_change_mode="guided"`): one action per distinguishable
   outcome. The live types are Island plus any type written on a permanent or a spell
   on the stack; each from-type the change would rewrite is paired with every live
@@ -1274,7 +1296,11 @@ entries underflow to exactly zero probability and entropy stays clean.
 - **Credit**: `gamma` 1. The reward is the terminal result and the critic predicts
   undiscounted P(win), so any gamma below 1 adds -(1 - gamma) V per step to the TD
   error, which rewards a losing seat for extra steps; `max_decisions` bounds stalling.
-  `lam` stays 0.95 pending calibration (it counts forced steps too).
+  `lam` is 0.95 per choice or payment step: the trace does not decay across a forced
+  step (one legal action), so a choice's advantage is the same however many forced
+  steps were recorded after it. The value and aux heads and the sigmoid run in fp32
+  under autocast: a bf16 logit left P(win) with about 130 distinct values over a
+  batch of 11,000 rows, and GAE differences those.
 - **Fresh-run regime**: `deploy/train-v4.args` carries v3's final curriculum (its
   scenario weights, scenario self-play 0.6, scenario boost 0.5) with consistency 2
   (v3's 25 was tuned on a trained critic). The LR decays by cosine over 200k
@@ -1283,10 +1309,31 @@ entries underflow to exactly zero probability and entropy stays clean.
   report counter is saved in the checkpoint, so a resume keeps the cadence.
 - **Scenario grading**: a terminator grades the lesson against the scripted seat. A
   scenario game that rolls self-play plays to its natural result, both seats
-  training. A terminator's "draw" is a decided game, not a truncation.
+  training. A terminator's "draw" is a decided game, not a truncation. The
+  difficulty EMA that drives scenario sampling is fed by the scripted games only:
+  with both seats the learner, p1's result measures how lopsided the constructed
+  position is.
+- **Failure handling**: an optimizer step whose gradient norm is not finite is
+  dropped and logged (`[update] ... dropped`), so one bad minibatch cannot put NaN
+  in the weights and the checkpoints after it. A game that raises in a worker comes
+  back empty with its traceback in the log (`[collect] game skipped`); the run stops
+  if more than four games and 0.1% of all games have done so. A dead worker rebuilds
+  the pool once and replays every chunk it took down. When the collector gives up
+  (or the inference server is gone) the trainer saves the state at that iteration
+  boundary and exits non-zero, and `deploy/fishrl-pc.sh` resumes it after 30 s
+  (`restarts.log`); three deaths in a row within five minutes of starting end the
+  session.
+- **Frozen anchor**: a report-time save pairs the current policy with the previous
+  report's, which is the pair the eval panel plays as "vs frozen self"; the anchor
+  rolls forward after the save (`at_report` in the payload tells a resume to do the
+  same).
 - **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
-  accumulated on the device with one host sync per update, and the
-  gradient-noise-scale probe only every `--gns-every` iterations.
+  accumulated on the device, and the gradient-noise-scale probe only every
+  `--gns-every` iterations. `torch.compile` builds one graph per token width plus one
+  each for a batch of 1 and a batch equal to the width, so a run has a handful of
+  one-off 10-25 s pauses the first time each occurs. Collector workers are recycled
+  every 8192 chunks (about six hours); a fresh worker rebuilds the scenario pools,
+  about 20 s.
 - **Recalibration**: the actor LR, entropy schedule and clip values are NOT carried
   over from v3. Choice-only minibatches raise the per-step entropy and clip-fraction
   baselines by about 1.3x, and the new architecture has a different gradient scale,
@@ -1296,7 +1343,11 @@ entries underflow to exactly zero probability and entropy stays clean.
 
 Report rows drop the guesser, public-estimator, privileged/public calibration and
 KL-teacher fields. They add `grad_norm_actor`, `grad_norm_critic` and `lr_scale`;
-ticks add the same plus `clip_frac`. The checkpoint payload is `format: 2`:
+ticks add the same plus `clip_frac`. `approx_kl` is mean((r - 1) - log r) over the
+sampled actions, which is never negative. `deckout_frac` and `turns_per_game` cover
+full games only (scenario games start mid-game); `dec_per_game` averages recorded
+decisions over full games, where a mirror game records both seats and a pool game
+one. The checkpoint payload is `format: 2`:
 `models` and `frozen` hold `actor` and `critic`, `optim` holds `actor` and `critic`,
 and `config` holds the architecture keys (`d_model`, `tf_layers`, `tf_heads`,
 `ctx_dim`, `critic_hidden`, `text_change_mode`, `critic_deckout_aux`), `seed` and
@@ -1421,13 +1472,6 @@ and never met it; v4 does not share that code.
 
 Surfaced during the audit behind this document; recorded so they are not rediscovered.
 
-- **`_pspecs` duplicates the serial sampling logic.** `train_loop.py:600-642` and `711-793` are two
-  implementations of the same seat/seed/member-kind dispatch, kept in lockstep **by comment only**,
-  with no test asserting equivalence. This is the highest-risk drift surface in the loop.
-- **`max_seconds` silently bypasses `ent_coef`** (`train_loop.py:807-811`) and anneals on
-  wall-clock instead. A fixed-wall-clock A/B of `--ent-reheat-period` would therefore be a no-op.
-- **`ent_start` has no CLI flag** (only `--ent-end`, `--ent-anneal-iters`, `--ent-reheat-period`,
-  `--ent-reheat-peak`).
 - **`FishAEC` defaults `max_decisions=4000`; `Config` uses 2000.** Every training path passes the
   cfg value explicitly, so this only bites a direct `FishAEC()` construction.
 - **`ent_reheat_peak` defaults to exactly `ent_start`** (both 0.02), so a re-heat replays the full

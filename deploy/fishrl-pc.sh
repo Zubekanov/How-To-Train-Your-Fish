@@ -14,6 +14,10 @@
 #  also closes the session (eval panel, dashboard, this script); Ctrl-C keeps
 #  the dashboard up until you press Enter, so the run can be read out.
 #
+#  A trainer that dies any other way (a crash, the OOM killer) is resumed from
+#  $CKPT/latest.pt after 30 s. Three deaths in a row within 5 minutes of their
+#  start end the session instead: that is a fault a restart does not clear.
+#
 #  Extra training flags pass through:   deploy/fishrl-pc.sh --max-hours 12
 #  Environment: FISHRL_PY (default ~/.venv/bin/python),
 #               FISHRL_CKPT (default <repo>/checkpoints-v4).
@@ -45,10 +49,15 @@ pkill -f -- "$SERVE_PAT" 2>/dev/null || true          # stale instance on the po
 "$PY" -m fishrl.serve --ckpt-dir "$CKPT" --allow-actions --actions-mode session \
     >"$CKPT/serve.log" 2>&1 &
 # Win-rate panels: waits for the trainer (trainer.lock), evals every 15 min on
-# the E-cores (LPs 16-27), exits with the session.
-"$PY" -m fishrl.eval.parallel_panel --ckpt-dir "$CKPT" --follow 900 \
-    --reserve-cores 12 --affinity 16,17,18,19,20,21,22,23,24,25,26,27 \
-    --seat-diag-games 48 >"$CKPT/eval-panel.log" 2>&1 &
+# the E-cores (LPs 16-27), exits when the trainer does. Started afresh with each
+# trainer start: one that outlived a dead trainer may be on its way out.
+: >"$CKPT/eval-panel.log"
+start_panel() {
+    pkill -f -- "$EVAL_PAT" 2>/dev/null || true
+    "$PY" -m fishrl.eval.parallel_panel --ckpt-dir "$CKPT" --follow 900 \
+        --reserve-cores 12 --affinity 16,17,18,19,20,21,22,23,24,25,26,27 \
+        --seat-diag-games 48 >>"$CKPT/eval-panel.log" 2>&1 &
+}
 
 # Open the address the dashboard actually binds (lan_ip(), the helper
 # fishrl.serve binds with), not the hostname.
@@ -69,13 +78,34 @@ fi
 read -r -a REGIME <"$REPO/deploy/train-v4.args"
 trap ':' INT                       # the script outlives Ctrl-C; the trainer gets the default
 set +e
-"$PY" -m fishrl.train --resume --iters 0 --ckpt-dir "$CKPT" "${REGIME[@]}" \
-    --report-every-seconds 900 --report-winrate-games 0 \
-    --checkpoint-every-seconds 900 \
-    --gpu --collect-workers 16 --reserve-cores 2 \
-    --collect-affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
-    --pipeline-collect --infer-server --compile "$@"
-rc=$?
+early_deaths=0
+while :; do
+    start_panel
+    started=$SECONDS
+    "$PY" -m fishrl.train --resume --iters 0 --ckpt-dir "$CKPT" "${REGIME[@]}" \
+        --report-every-seconds 900 --report-winrate-games 0 \
+        --checkpoint-every-seconds 900 \
+        --gpu --collect-workers 16 --reserve-cores 2 \
+        --collect-affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+        --pipeline-collect --infer-server --compile "$@"
+    rc=$?
+    # 0: a requested stop or a reached cap. 2: bad arguments. 130/143: interrupted
+    # or terminated before the graceful handler was up. None of these is a crash.
+    case "$rc" in 0|2|130|143) break ;; esac
+    [[ -f "$CKPT/TEARDOWN" ]] && break
+    if (( SECONDS - started < 300 )); then
+        early_deaths=$((early_deaths + 1))
+    else
+        early_deaths=0
+    fi
+    if (( early_deaths >= 3 )); then
+        echo "[fishrl-pc] trainer died $early_deaths times in a row soon after starting (last code $rc); not restarting."
+        break
+    fi
+    echo "[fishrl-pc] $(date '+%F %T') trainer died (code $rc); resuming from $CKPT/latest.pt in 30 s (Ctrl-C to end the session)" \
+        | tee -a "$CKPT/restarts.log"
+    sleep 30 || break
+done
 set -e
 
 # The eval panel only checks trainer.lock between panels; an in-flight one
@@ -85,14 +115,19 @@ echo
 echo "[fishrl-pc] trainer exited (code $rc); stopping the eval panel..."
 pkill -f -- "$EVAL_PAT" 2>/dev/null || true
 
+if (( rc == 0 )); then
+    ended="Session ended; the trainer checkpointed to $CKPT/latest.pt."
+else
+    ended="Session ended: the trainer exited with code $rc; the newest save is $CKPT/latest.pt."
+fi
 if [[ -f "$CKPT/TEARDOWN" ]]; then
     rm -f "$CKPT/TEARDOWN"
     echo "[fishrl-pc] full teardown requested from the dashboard; closing it too."
-    echo "[fishrl-pc] session ended; the trainer checkpointed to $CKPT/latest.pt."
+    echo "[fishrl-pc] $ended"
     exit "$rc"
 fi
 
-echo "Session ended; the trainer checkpointed to $CKPT/latest.pt."
+echo "$ended"
 echo "The dashboard is still running at http://$LANIP:8765/"
 read -r -p "Press Enter to stop it... " _ || true
 exit "$rc"

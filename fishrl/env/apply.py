@@ -36,7 +36,10 @@ def apply_atomic(g, viewer: str, action: int) -> bool:
         if name == "CYCLE_HAND":
             return E.cycle(g, viewer, hand[i])
         if name == "ACTIVATE":
-            return E.activate_ability(g, viewer, bf[i // A.ABIL_SLOTS], i % A.ABIL_SLOTS)
+            return E.activate_ability(g, viewer, bf[i // A.ABIL_SLOTS], i % A.ABIL_SLOTS,
+                                      hold=True)
+        if name == "TAP_LAND":
+            return E.tap(g, viewer, bf[i])
 
     elif t == "pay":
         if name == "CANCEL_PAY":

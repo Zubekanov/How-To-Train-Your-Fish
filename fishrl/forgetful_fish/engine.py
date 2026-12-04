@@ -908,11 +908,12 @@ def _pay_source(g: GameState, player: str, iid: str, ab: dict) -> None:
         _mark_seen(g, iid)
 
 
-def activate_ability(g: GameState, player: str, iid: str, index: int) -> bool:
+def activate_ability(g: GameState, player: str, iid: str, index: int, hold: bool = False) -> bool:
     """Activate ability `index` of permanent `iid`. A mana cost is paid from the
     pool or by entering payment mode (tap lands) like casting a spell. Mana
     abilities may also be activated *during* a payment (CR 605.3a) — they pay the
-    cost being asked for instead of floating."""
+    cost being asked for instead of floating. `hold`: keep priority after the
+    ability goes on the stack (as `play` does)."""
     pend = g.pending
     in_pay = bool(pend and pend.type == "pay" and pend.player == player)
     if not in_pay and (g.priority_player != player or (pend and pend.type != "priority")):
@@ -942,10 +943,10 @@ def activate_ability(g: GameState, player: str, iid: str, index: int) -> bool:
             _complete_payment(g, player, ctx)
         return True
     colored, generic = _parse_cost(ab["cost"])        # coloured pips preserved ({1}{U} != {2})
-    ctx = _new_payment({"kind": "activate", "source": iid, "index": index,
+    ctx = _new_payment({"kind": "activate", "source": iid, "index": index, "hold": hold,
                         "name": g.objects[iid].name}, p.mana_pool, colored, generic)
     if _payment_done(ctx):
-        _resolve_activation(g, player, iid, index)
+        _resolve_activation(g, player, iid, index, hold)
         return True
     g.pending = PendingDecision(type="pay", player=player, context=ctx)
     return True
@@ -956,14 +957,15 @@ def _complete_payment(g: GameState, player: str, ctx: dict) -> None:
     Any unspent mana stays floating in the pool."""
     g.pending = None
     if ctx.get("kind") == "activate":
-        _resolve_activation(g, player, ctx["source"], ctx["index"])
+        _resolve_activation(g, player, ctx["source"], ctx["index"], ctx.get("hold", False))
     elif ctx.get("kind") == "cycle":
         _resolve_cycle(g, player, ctx["source"])
     else:
         _finish_cast(g, player, ctx["instance_id"], ctx.get("hold", False), ctx.get("targets"))
 
 
-def _resolve_activation(g: GameState, player: str, iid: str, index: int) -> None:
+def _resolve_activation(g: GameState, player: str, iid: str, index: int,
+                        hold: bool = False) -> None:
     """Cost paid: tap/sacrifice the source, then add mana (off the stack) or put
     the non-mana ability on the stack."""
     obj = g.objects[iid]
@@ -980,7 +982,7 @@ def _resolve_activation(g: GameState, player: str, iid: str, index: int) -> None
     g.log.append(f"{g.players[player].name} activates {obj.name}.")
     g.passed = {"p1": False, "p2": False}
     _give_priority(g, player)
-    if g.priority_player == player:                       # default: pass after activating
+    if g.priority_player == player and not hold:          # default: pass after activating
         pass_priority(g, player)
 
 

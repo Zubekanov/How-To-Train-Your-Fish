@@ -323,15 +323,19 @@ def test_peer_alive_probe_and_cache(site):
 
 # ── control plane ─────────────────────────────────────────────────────────────
 
-def test_actions_registry_per_platform(tmp_path):
+def test_actions_registry_per_mode(tmp_path):
     d = str(tmp_path)
-    nt = Actions(d, "fishrl-selfplay", "fishrl-eval.service", os_name="nt")
+    nt = Actions(d, "fishrl-selfplay", "fishrl-eval.service", "session", os_name="nt")
     assert [a["id"] for a in nt.list()] == ["stop_session", "run_eval_local",
                                             "sleep_display"]
     (sleep,) = [a for a in nt.list() if a["id"] == "sleep_display"]
     assert sleep["countdown"] == 3 and not sleep["danger"]   # 3-2-1 on the button, no dialog
-    px = Actions(d, "fishrl-selfplay", "fishrl-eval.service", os_name="posix")
+    lx = Actions(d, "fishrl-selfplay", "fishrl-eval.service", "session", os_name="posix")
+    assert [a["id"] for a in lx.list()] == ["stop_session", "run_eval_local"]
+    px = Actions(d, "fishrl-selfplay", "fishrl-eval.service", "systemd", os_name="posix")
     assert [a["id"] for a in px.list()] == ["stop_trainer", "start_trainer", "run_eval"]
+    with pytest.raises(ValueError):
+        Actions(d, "u", "e", "bogus")
 
 
 def test_stop_action_does_not_promise_a_handback_that_never_runs(tmp_path):
@@ -342,7 +346,7 @@ def test_stop_action_does_not_promise_a_handback_that_never_runs(tmp_path):
     from fishrl.serve.__main__ import Actions
     from fishrl.train.locks import hold_lockfile, unlock
 
-    a = Actions(str(tmp_path), "u", "e", os_name="nt")
+    a = Actions(str(tmp_path), "u", "e", "session", os_name="nt")
     (label,) = [x["label"] for x in a.list() if x["id"] == "stop_session"]
     assert "hand back" not in label.lower() and "handback" not in label.lower()
     assert label == "End training session"
@@ -359,7 +363,7 @@ def test_stop_action_does_not_promise_a_handback_that_never_runs(tmp_path):
 
 def test_stop_session_validates_state_and_writes_stop_file(tmp_path):
     d = str(tmp_path)
-    a = Actions(d, "u", "e", os_name="nt")
+    a = Actions(d, "u", "e", "session", os_name="nt")
     ok, msg = a.run("stop_session")                      # no trainer -> refused
     assert ok is False and "no trainer" in msg
     assert not os.path.exists(os.path.join(d, "STOP"))
@@ -391,7 +395,7 @@ def test_actions_endpoints_disabled_by_default(site):
 def test_action_post_roundtrip(tmp_path):
     import threading
     d = str(tmp_path)
-    httpd = serve(d, "127.0.0.1", 0, actions=Actions(d, "u", "e", os_name="nt"))
+    httpd = serve(d, "127.0.0.1", 0, actions=Actions(d, "u", "e", "session", os_name="nt"))
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:

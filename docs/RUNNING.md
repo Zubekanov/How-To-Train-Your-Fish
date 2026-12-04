@@ -154,6 +154,19 @@ python -m fishrl.train --resume --iters 0 --max-hours 48
 existing checkpoint requires `--fresh`). On resume the architecture/seed are taken from the
 checkpoint (the `--encoder*` flags are ignored, and a mismatch is rejected).
 
+On the training PC (Linux, i7-14700KF, RTX 3060) a session is one command:
+
+```bash
+deploy/fishrl-pc.sh                  # resume checkpoints-v4/latest.pt, or fresh-start from train.args
+deploy/fishrl-pc.sh --max-hours 12   # extra trainer flags pass through
+```
+
+It starts the `fishrl.serve` dashboard (with the "End training session" button) and the
+15-minute win-rate panel on the E-cores, then trains in the terminal with 16 P-core collector
+workers, the GPU inference server and `--compile`. Ctrl-C checkpoints and keeps the dashboard
+up until Enter; the dashboard button closes everything. `FISHRL_PY` and `FISHRL_CKPT` override
+the interpreter (`~/.venv/bin/python`) and the lineage dir.
+
 A `Restart=always` systemd **system** service (`/etc/systemd/system/fishrl-selfplay.service`,
 running as the user via `User=`) drives this offline and auto-resumes on crash/reboot.
 The unit files and launcher scripts are committed under [`deploy/`](../deploy/) (see its

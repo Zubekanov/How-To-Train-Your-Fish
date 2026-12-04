@@ -71,6 +71,7 @@ HEARTBEAT_S = 15.0
 TRAINER_LOCK = "trainer.lock"                          # fishrl.train.ownership's name
 STOP_FILE = "STOP"                                     # train_loop's stop-file protocol
 TEARDOWN_FILE = "TEARDOWN"                             # launcher's full-cleanup protocol
+ACTION_MODES = ("session", "systemd")                  # see Actions
 PEER = "peer.json"                                     # fishrl.train.ownership's name
 PEER_PROBE_TIMEOUT_S = 2.0
 PEER_PROBE_TTL_S = 15.0
@@ -226,45 +227,51 @@ class Store:
 
 class Actions:
     """The opt-in control plane (--allow-actions). POST-only, server-side state
-    validation, platform-specific registry:
+    validation, one registry per `mode` (how the trainer was launched):
 
-      * Windows (a console session): "End training session" drops the STOP file --
+      * "session" (a launcher session: deploy/fishrl-pc.bat on Windows,
+        deploy/fishrl-pc.sh on Linux): "End training session" drops the STOP file --
         the trainer checkpoints and exits at the next iteration boundary -- plus a
-        TEARDOWN marker the launcher bat consumes after the trainer exits to close
+        TEARDOWN marker the launcher consumes after the trainer exits to close
         the WHOLE session: eval panel, this dashboard (and its window), and the
         trainer console. A Ctrl-C end leaves no marker, so that path keeps the
         dashboard up and the console readable. It used to be "End session & hand
         back", because fishrl.relay launched the trainer and handed the lineage
-        back to the ODROID afterwards. Training is local-only now
-        (deploy/fishrl-pc.bat), so there is nothing to hand back and the old
-        label promised a step that never runs.
-      * POSIX (the systemd box): stop/start the trainer unit and kick the eval
+        back to the ODROID afterwards. Training is local-only now, so there is
+        nothing to hand back and the old label promised a step that never runs.
+        "Sleep display" is Windows-only.
+      * "systemd" (the always-on box): stop/start the trainer unit and kick the eval
         oneshot, via ``sudo -n systemctl`` (needs the NOPASSWD rule). A raw STOP
         file is wrong here: Restart=always would just resurrect the trainer.
 
     Nothing destructive is exposed -- no --fresh, no claim/force."""
 
-    def __init__(self, ckpt_dir: str, unit: str, eval_unit: str,
+    def __init__(self, ckpt_dir: str, unit: str, eval_unit: str, mode: str,
                  os_name: str = os.name):
-        self.dir, self.unit, self.eval_unit, self.os_name = ckpt_dir, unit, eval_unit, os_name
+        if mode not in ACTION_MODES:
+            raise ValueError(f"unknown actions mode {mode!r}")
+        self.dir, self.unit, self.eval_unit = ckpt_dir, unit, eval_unit
+        self.mode, self.os_name = mode, os_name
 
     def _trainer_live(self) -> bool:
         return is_locked(os.path.join(self.dir, TRAINER_LOCK))
 
     def list(self) -> list:
         live = self._trainer_live()
-        if self.os_name == "nt":
-            return [{"id": "stop_session", "label": "End training session",
+        if self.mode == "session":
+            acts = [{"id": "stop_session", "label": "End training session",
                      "danger": True, "enabled": live,
                      "reason": None if live else "no trainer is running here"},
                     {"id": "run_eval_local", "label": "Run eval panel now",
-                     "danger": False, "enabled": True, "reason": None},
-                    # `countdown` makes the CLIENT count 3-2-1 on the button before
-                    # POSTing (no confirm dialog) — you asked for the lights out,
-                    # you get three seconds to take your hand off the mouse.
-                    {"id": "sleep_display", "label": "Sleep display",
-                     "danger": False, "enabled": True, "reason": None,
-                     "countdown": 3}]
+                     "danger": False, "enabled": True, "reason": None}]
+            if self.os_name == "nt":
+                # `countdown` makes the CLIENT count 3-2-1 on the button before
+                # POSTing (no confirm dialog) — you asked for the lights out,
+                # you get three seconds to take your hand off the mouse.
+                acts.append({"id": "sleep_display", "label": "Sleep display",
+                             "danger": False, "enabled": True, "reason": None,
+                             "countdown": 3})
+            return acts
         return [
             {"id": "stop_trainer", "label": f"Stop trainer ({self.unit})",
              "danger": True, "enabled": live,
@@ -719,13 +726,18 @@ def main() -> None:
     ap.add_argument("--no-redirect", action="store_true",
                     help="never 307 data endpoints at a relay peer (peer.json); "
                          "always serve the local rows")
+    ap.add_argument("--actions-mode", choices=ACTION_MODES,
+                    default="session" if os.name == "nt" else "systemd",
+                    help="which control plane --allow-actions mounts: 'session' for a "
+                         "launcher-run trainer (deploy/fishrl-pc.*), 'systemd' for the "
+                         "trainer unit")
     ap.add_argument("--unit", default="fishrl-selfplay",
-                    help="systemd trainer unit the POSIX actions manage")
+                    help="systemd trainer unit the systemd actions manage")
     ap.add_argument("--eval-unit", default="fishrl-eval.service",
                     help="systemd oneshot the 'Run eval panel now' action starts")
     args = ap.parse_args()
 
-    actions = (Actions(args.ckpt_dir, args.unit, args.eval_unit)
+    actions = (Actions(args.ckpt_dir, args.unit, args.eval_unit, args.actions_mode)
                if args.allow_actions else None)
     httpd = serve(args.ckpt_dir, args.bind, args.port, actions,
                   redirect=not args.no_redirect)

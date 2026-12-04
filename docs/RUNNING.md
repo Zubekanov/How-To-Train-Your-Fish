@@ -55,6 +55,43 @@ from fishrl.opponents.random_masked import RandomMaskedPolicy
 print(evaluate(RandomMaskedPolicy().act, n_games=20))   # win/loss record
 ```
 
+## Ceiling study (GOAL.md 5.1)
+
+A clairvoyant search player against each heuristic bot. It sees every hidden card and
+the engine's random state, so a cloned game replays the future exactly. At each of its
+decisions it tries every legal choice (a whole compound decision, or a cast with its
+target and payment, counts as one), lets the bot answer, and rolls the rest of the
+game out with each heuristic in the portfolio playing its seat. It plays the first
+choice that wins and hands its seat to that heuristic; otherwise it plays the
+best-scoring choice and searches again at the next decision.
+
+```bash
+python -m fishrl.eval.ceiling --pairs 20 --workers 8 --out ceiling-pilot.jsonl
+```
+
+```bash
+python -m fishrl.eval.ceiling --pairs 1000 --workers 16 --out ceiling.jsonl --resume
+```
+
+```bash
+python -m fishrl.eval.ceiling --seeds-from ceiling.jsonl --depth 2 --budget 100000 --workers 16 --out ceiling-deep.jsonl
+```
+
+Every game appends one JSON line, so a stopped study resumes with `--resume`. The summary
+gives each bot's win rate with its paired 95% interval, endings, play/draw splits,
+the heuristic each game committed to, seconds per game, the lost seeds, and the
+study's own limits per game:
+- `diverged`: a win found in a clone that the real game did not reproduce;
+- `budget_exhausted`: the game ran out of rollouts (`--budget`) and committed to its
+  best line so far;
+- `capped`: a decision with more choices than `--compound-cap`, sampled at random;
+- `rollout_errors`, `truncated`, and game errors.
+
+Seeds start at 900,000,000, a band of the study's own; never train or eval on it.
+Before it commits, the searcher plays through the learner's own windows and masks, so
+the limits in DESIGN.md 6.1 apply to it too. After it commits, the heuristic plays at
+engine level.
+
 ## Self-play training stack
 
 Adversarial self-play with masked PPO over a shared actor and a separate critic:
@@ -274,7 +311,7 @@ fishrl/
   train/            config.py, train_loop.py, ppo.py, collector.py, pcollect.py,
                     inference.py, pfsp.py, scenarios/, checkpoint.py, stats.py, ...
   eval/             metrics.py, parallel_panel.py, seat_report.py, smoke.py,
-                    backfill_stats.py
+                    backfill_stats.py, heuristic_duel.py, ceiling.py
   tests/            pytest suite
 deploy/             systemd units + launchers for the offline service (see deploy/README.md)
 ```

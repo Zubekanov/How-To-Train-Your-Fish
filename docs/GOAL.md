@@ -106,11 +106,28 @@ are comparable across the run and separate from the final band.
 
 The two weeks start only when all of these hold:
 
-1. **Ceiling study.** For each bot, estimate an upper bound on any player's win rate:
-   a search player that sees the hidden cards and the library order, playing 2,000
-   games against it. If that player cannot clear 95% plus its margin against a bot, no
-   legal player can, and the target for that bot is revised in this document before
-   launch. This study does not exist yet and must be built.
+1. **Ceiling study** (`fishrl.eval.ceiling`, see RUNNING.md). For each bot, a
+   clairvoyant search player plays 1,000 seed pairs (2,000 games) on the study's own
+   seed band. It sees the bot's hand, the library order and the engine's random state,
+   so a cloned game replays the future exactly and every win it finds is a real win.
+   Its losses prove nothing on their own: it has more information than any legal
+   player, but its search is bounded, so a loss is a loss for this search, not a
+   forced loss. Hence:
+   - If the lower end of its 95% interval is at or above 95%, the study shows no sign
+     that the target is out of reach against that bot.
+   - Otherwise its lost games are re-searched deeper (`--seeds-from`, `--depth 2`, a
+     larger budget), and the games still lost are reviewed by hand (all of them, or a
+     random 50 if there are more). Only losses the review judges forced, where no
+     line wins even with everything visible, count against the target. If forced
+     losses alone put 95% out of reach against a bot (the lower end of their rate's
+     95% interval above 5%), the target for that bot is revised in this document
+     before launch.
+   - Results are used only with zero game errors and zero divergences. A divergence
+     is a win found in a clone that the real game did not reproduce; it breaks the
+     study's premise and is fixed first.
+
+   The study is built (2026-12-05) and has not been run. A pilot of 20 seed pairs per
+   bot sizes the full study before it is launched.
 2. **Limits register reviewed.** Every row of the register in DESIGN.md has been
    re-read against the code, and no open "fix before launch" item remains. The one open
    design decision at the time of writing is in section 7.

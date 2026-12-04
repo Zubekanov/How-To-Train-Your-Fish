@@ -296,3 +296,48 @@ def test_shm_pool_roundtrip_and_recycle():
         assert all(len(b.games) == 1 for b in bufs)
     finally:
         pc.close()
+
+
+def test_workers_are_replaced_between_sets_and_keep_their_number(monkeypatch):
+    """Worker renewal is a whole new pool built while nothing is in flight, so the
+    pool never runs short of workers and the next set plays as usual."""
+    cfg, m, pc = _collector(monkeypatch)
+    monkeypatch.setattr(ParallelCollector, "RENEW_SETS", 2)
+    try:
+        specs = [{"kind": "self", "seed": 7}, {"kind": "self", "seed": 8}]
+        pc.gather(pc.submit(m, specs, it=1), 2)
+        first = pc._ex
+        assert pc.renew_workers_if_due() is False            # one set so far
+        pc.gather(pc.submit(m, specs, it=2), 2)
+        old = set(first._processes)
+        assert pc.renew_workers_if_due() is True and pc._ex is not first
+        bufs = pc.gather(pc.submit(m, specs, it=3), 2)
+        assert all(b.steps for b in bufs)
+        assert len(pc._ex._processes) == 2 and not old & set(pc._ex._processes)
+        assert pc.renew_workers_if_due() is False            # the count starts over
+    finally:
+        pc.close()
+
+
+def test_a_set_that_never_comes_back_ends_in_collector_hung(monkeypatch):
+    """A task no worker will ever finish: gather gives up after SET_TIMEOUT_S, kills
+    the workers (so the interpreter can exit) and raises for the trainer to save."""
+    from concurrent.futures import Future
+
+    from fishrl.train.pcollect import CollectorHung
+
+    cfg, m, pc = _collector(monkeypatch)
+    try:
+        specs = [{"kind": "self", "seed": 7}]
+        pc.gather(pc.submit(m, specs, it=1), 1)
+        procs = list(pc._ex._processes.values())
+        monkeypatch.setattr(ParallelCollector, "SET_TIMEOUT_S", 0.2)
+        with pytest.raises(CollectorHung):
+            pc.gather([(Future(), [dict(specs[0], idx=0)], 7)], 1)
+        import time
+        deadline = time.monotonic() + 10.0     # the pool's own thread reaps them too
+        while any(p.is_alive() for p in procs) and time.monotonic() < deadline:
+            procs[0].join(0.05)
+        assert procs and not any(p.is_alive() for p in procs)
+    finally:
+        pc.close()

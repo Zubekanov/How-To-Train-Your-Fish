@@ -30,7 +30,8 @@ import time
 import zlib
 
 import numpy as np
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait as _fwait
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor,
+                                TimeoutError as _FutTimeout, wait as _fwait)
 from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 
@@ -454,6 +455,11 @@ def _cpu_state(net) -> dict:
     return np_state(net)
 
 
+class CollectorHung(RuntimeError):
+    """A set of games did not come back within ParallelCollector.SET_TIMEOUT_S. The
+    workers have been killed; the trainer saves and exits, and the launcher resumes."""
+
+
 class CollectorStopped(Exception):
     """Raised out of gather/collect when a stop is requested DURING recovery, so a
     resource storm's backoff doesn't swallow the End-session button: the trainer
@@ -539,20 +545,56 @@ class ParallelCollector:
         self.timing = {"gap_s": 0.0, "play_s": 0.0, "n": 0}
         self._dec = ThreadPoolExecutor(max_workers=12, thread_name_prefix="pcollect-decode")
 
+    # A set of games normally takes seconds, a pool warm-up under a minute and the
+    # retry backoffs four: past this the set is not coming back.
+    SET_TIMEOUT_S = 900.0
+    # Workers are replaced after this many sets as a backstop against a slow leak in
+    # a worker (the one known leak, torch tensor unpickling of the weights, is fixed
+    # at the source by the numpy transport format; see inference.np_state). A fresh
+    # pool rebuilds every scenario pool in every worker (~50 s for 16 of them), so
+    # this is set where that is rare: about once in five hours.
+    RENEW_SETS = 8192
+
     def _new_executor(self) -> ProcessPoolExecutor:
-        # Recycle each worker after this many tasks: a backstop against a slow leak
-        # in a worker (the one known leak, torch tensor unpickling of the weights, is
-        # fixed at the source by the numpy transport format; see inference.np_state).
-        # A fresh worker rebuilds every scenario pool (~20 s), so the cap is set where
-        # that is rare: about once in six hours at two games per worker per iteration.
+        # no max_tasks_per_child: on CPython 3.12 a worker that retires is replaced
+        # only if no other worker is idle at that moment, so the pool shrinks and can
+        # be left with queued tasks and no worker at all
         self._gen += 1
+        self._sets = 0
+        return ProcessPoolExecutor(max_workers=self.workers,
+                                   initializer=_winit, initargs=(self._lite,))
+
+    def renew_workers_if_due(self) -> bool:
+        """Replace the worker processes once RENEW_SETS sets have been gathered. Call
+        with nothing in flight (between a gather and the next submit)."""
+        if self._sets < self.RENEW_SETS:
+            return False
+        self._ex.shutdown(wait=True)
+        self._ex = self._new_executor()
+        return True
+
+    def _await(self, fut, deadline: float):
+        """The task's result, or CollectorHung if it is not done by `deadline`."""
         try:
-            return ProcessPoolExecutor(max_workers=self.workers,
-                                       initializer=_winit, initargs=(self._lite,),
-                                       max_tasks_per_child=16384)
-        except TypeError:                              # python < 3.11: no recycling
-            return ProcessPoolExecutor(max_workers=self.workers,
-                                       initializer=_winit, initargs=(self._lite,))
+            return fut.result(timeout=max(0.0, deadline - time.monotonic()))
+        except _FutTimeout:
+            if fut.done():                             # a TimeoutError the task raised
+                raise
+            self._abandon("a collector task")
+
+    def _abandon(self, what: str):
+        """Kill the workers of a pool that stopped answering (a live worker would keep
+        the interpreter from exiting) and raise CollectorHung."""
+        for proc in list(getattr(self._ex, "_processes", {}).values()):
+            try:
+                proc.kill()
+            except Exception:                          # noqa: BLE001
+                pass
+        try:
+            self._ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:                              # noqa: BLE001
+            pass
+        raise CollectorHung(f"{what} not back after {self.SET_TIMEOUT_S:.0f} s; workers killed")
 
     def _rebuild(self) -> None:
         """Replace a pool a dead worker has poisoned (every later submit or result
@@ -645,11 +687,15 @@ class ParallelCollector:
         out: dict = {}
         blobs: list = [None] * len(items)
         failed = []
+        deadline = time.monotonic() + self.SET_TIMEOUT_S
         for k, (fut, chunk, seed) in enumerate(items):
             try:
-                blobs[k] = fut.result()
+                blobs[k] = self._await(fut, deadline)
+            except CollectorHung:
+                raise
             except Exception as e:                     # noqa: BLE001 -- retry ANY chunk failure
                 failed.append((k, fut, chunk, seed, e))
+        self._sets += 1
         for k, blob in self._retry_chunks(failed):
             blobs[k] = blob
         for decoded in self._dec.map(lambda b: _decode(b, self._pool), blobs):
@@ -689,7 +735,10 @@ class ParallelCollector:
         got: list = []
         decoding: list = []                            # (i, future-of-decode)
         while len(got) + len(decoding) < n and pending:
-            done, _ = _fwait(list(pending), return_when=FIRST_COMPLETED)
+            done, _ = _fwait(list(pending), timeout=self.SET_TIMEOUT_S,
+                             return_when=FIRST_COMPLETED)
+            if not done:
+                self._abandon(f"{len(pending)} streamed games")
             # several may land together: take at most n overall, the rest stay pending
             for fut in sorted(done, key=pending.get)[:n - len(got) - len(decoding)]:
                 i = pending.pop(fut)
@@ -764,9 +813,12 @@ class ParallelCollector:
             futs = [(k, self._submit(self._last_blob, chunk, seed), chunk, seed)
                     for k, _f, chunk, seed, _e in failed]
             failed = []
+            deadline = time.monotonic() + self.SET_TIMEOUT_S
             for k, fut, chunk, seed in futs:
                 try:
-                    out.append((k, fut.result()))
+                    out.append((k, self._await(fut, deadline)))
+                except CollectorHung:
+                    raise
                 except Exception as e:                 # noqa: BLE001
                     failed.append((k, fut, chunk, seed, e))
         if failed:
@@ -776,6 +828,7 @@ class ParallelCollector:
     def collect(self, m, specs: list, it: int) -> list:
         """Synchronous submit+gather: play every spec with the CURRENT weights of
         `m` (strictly on-policy, exactly like the serial path)."""
+        self.renew_workers_if_due()
         return self.gather(self.submit(m, specs, it), len(specs))
 
     def recycle(self, block_ids) -> None:

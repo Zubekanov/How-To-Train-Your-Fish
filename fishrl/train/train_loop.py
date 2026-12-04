@@ -912,6 +912,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             pipe_pending = (specs, metas, pcol.submit(m, specs, done, per_game=True))
                         specs, metas, futs = pipe_pending
                         bufs = pcol.gather(futs, len(specs))
+                        if pcol.renew_workers_if_due():      # nothing in flight here
+                            log(f"[pcollect] collector workers replaced at it={done}")
                         nspecs, nmetas = _pspecs(done + 1)
                         pipe_pending = (nspecs, nmetas,
                                         pcol.submit(m, nspecs, done + 1, per_game=True))

@@ -1225,9 +1225,10 @@ is reached exactly once and no build dead-ends.
 - **Casting or activating keeps priority**: the player passes as its own action, so
   it can respond to its own spell or ability.
 - **Mana abilities** are offered while paying a cost. At priority only a mana source
-  that an opposing spell or ability targets may be tapped or sacrificed for mana:
-  the mana floats until the step ends, and a sacrificed target leaves the spell with
-  none.
+  that an opposing spell or ability targets may be used: sacrificing it leaves the
+  spell without a target, and tapping it floats the mana until the step ends, which
+  is offered to a seat with something to spend mana on (a spell or a cycling card in
+  hand, or a permanent's ability with a cost).
 - **Text change** (`text_change_mode="guided"`): one action per distinguishable
   outcome. The live types are Island plus any type written on a permanent or a spell
   on the stack; each from-type the change would rewrite is paired with every live
@@ -1330,7 +1331,9 @@ entries underflow to exactly zero probability and entropy stays clean.
   is in every checkpoint and stats.json report (`game_errors`). Once more than four
   games and 0.2% of the session's last 50,000 games have done so, the trainer saves
   and exits with code 3, which the launchers do not resume. A dead worker rebuilds
-  the pool once and replays every chunk it took down. When the collector gives up
+  the pool once and replays every chunk it took down. A set of games that is not
+  back after 15 minutes has its workers killed and counts as the collector giving
+  up. When the collector gives up
   (or the inference server is gone) the trainer saves the state at that iteration
   boundary and exits non-zero, and `deploy/fishrl-pc.sh` resumes it after 30 s
   (`restarts.log`); three deaths in a row within five minutes of starting end the
@@ -1343,9 +1346,13 @@ entries underflow to exactly zero probability and entropy stays clean.
   accumulated on the device, and the gradient-noise-scale probe only every
   `--gns-every` iterations. `torch.compile` builds one graph per token width plus one
   each for a batch of 1 and a batch equal to the width, so a run has a handful of
-  one-off 10-25 s pauses the first time each occurs. Collector workers are recycled
-  every 16384 games (about six hours); a fresh worker rebuilds the scenario pools,
-  about 20 s.
+  one-off 10-25 s pauses the first time each occurs. The collector's worker
+  processes are replaced every 8192 sets of games (about five hours) by building a
+  new pool between a gather and the next submit, when nothing is in flight; the
+  fresh workers rebuild the scenario pools, about 50 s for all 16. `ProcessPoolExecutor`'s own
+  `max_tasks_per_child` is not used: on CPython 3.12 a retiring worker is replaced
+  only if no other worker is idle, so the pool shrinks and can end with queued tasks
+  and no worker.
 - **Recalibration**: the actor LR, entropy schedule and clip values are NOT carried
   over from v3. Choice-only minibatches raise the per-step entropy and clip-fraction
   baselines by about 1.3x, and the new architecture has a different gradient scale,

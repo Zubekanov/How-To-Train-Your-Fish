@@ -1262,6 +1262,23 @@ gap includes the one-off compile pause, so it is not comparable. Reading it:
   1.5 s of a 2.2 s iteration, so the remaining levers are fewer `ppo_epochs`, a
   larger `minibatch`, or a smaller `ctx_dim`.
 
+**Depth vs. context width** (rung 4 code, `--compile`, same protocol). The
+post-pooling context MLP holds most of the parameters: its input is 2 x 9 zones x
+d + d + globals (~2.5k wide), so its first layer scales with `ctx_dim`.
+
+| layers | ctx_dim | actor params (transformer / ctx MLP) | it/h | update s/iter |
+|---|---|---|---|---|
+| 2 | 512 | 3.88M (0.40M / 2.36M) | 1631 | 1.49 |
+| 2 | 256 | 2.13M (0.40M / 0.92M) | 1959 | 1.27 |
+| 3 | 256 | 2.33M (0.59M / 0.92M) | 1647 | 1.68 |
+| 3 | 384 | 3.14M (0.59M / 1.57M) | 1534 | 1.79 |
+| 4 | 256 | 2.53M (0.79M / 0.92M) | 1301 | 2.24 |
+
+Halving `ctx_dim` buys back about one transformer layer: 3 layers at 256 run at
+the speed of 2 layers at 512. Each layer costs ~0.4 s of update; `ctx_dim` 512 ->
+256 saves ~0.2 s. Throughput does not say which learns better; that needs a
+training comparison.
+
 Profiling the update on a captured batch found three costs that shape the code:
 
 - `name_vectors` is a one-hot through the name `Linear`, not a row gather. The

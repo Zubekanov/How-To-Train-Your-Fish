@@ -149,6 +149,13 @@ def test_report_save_pairs_the_policy_with_the_previous_reports(tmp_path):
                for k, v in p["models"]["actor"].items())
     policy_at_2 = p["models"]["actor"]
 
+    # resumed and stopped before it trains again: the file still holds that pair
+    train(cfg, build_models(cfg), resume_path=latest, checkpoint_path=latest)
+    p = ckpt.load_checkpoint(latest)
+    assert p["done"] == 2 and p["frozen_it"] == 1 and p["at_report"]
+    assert any(not torch.equal(v, p["frozen"]["actor"][k])
+               for k, v in p["models"]["actor"].items())
+
     cfg2 = _cfg(iters=3, seed=5, report_every_seconds=0.0, report_winrate_games=0)
     train(cfg2, build_models(cfg2), resume_path=latest, checkpoint_path=latest)
     p = ckpt.load_checkpoint(latest)
@@ -175,6 +182,31 @@ def test_a_collection_failure_leaves_a_checkpoint_to_resume(tmp_path, monkeypatc
     with pytest.raises(BrokenPipeError):
         train(cfg, build_models(cfg), checkpoint_path=latest)
     assert ckpt.load_checkpoint(latest)["done"] == 2
+
+
+@slow
+def test_too_many_game_errors_end_the_session_with_the_count_saved(tmp_path, monkeypatch):
+    """One game of every iteration raises in its worker: each is skipped and logged,
+    and past the threshold the trainer saves (the count rides in the checkpoint, so a
+    restart does not start counting from zero) and raises the error the launcher does
+    not resume."""
+    from fishrl.train.pcollect import ParallelCollector
+    from fishrl.train.train_loop import TooManyGameErrors
+    latest = ckpt.latest_path(str(tmp_path))
+    real = ParallelCollector.submit
+
+    def submit(self, m, specs, it, per_game=False):
+        specs[1] = {"kind": "scenario", "name": "no_such_scenario", "seed": 1}
+        return real(self, m, specs, it, per_game)
+    monkeypatch.setattr(ParallelCollector, "submit", submit)
+    cfg = _cfg(iters=20, seed=5, collect_workers=1, games_per_iter=2,
+               checkpoint_every_seconds=1e9, report_winrate_games=0)
+    lines: list = []
+    with pytest.raises(TooManyGameErrors):
+        train(cfg, build_models(cfg), checkpoint_path=latest, log=lines.append)
+    assert sum("game skipped" in line for line in lines) == 5
+    p = ckpt.load_checkpoint(latest)
+    assert p["game_errors"] == 5 and p["done"] == 4
 
 
 @slow

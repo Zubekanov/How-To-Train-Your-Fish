@@ -878,14 +878,16 @@ Anchors are seeded per-chunk, so a panel is **reproducible for a fixed checkpoin
 games** (harvested games were played by earlier policies, so they stay in the reported curve
 only): a panel's score is its *lowest* fresh anchor win-rate — the wr vs its hardest
 opponent, in practice the newest testbench heuristic. The stored best is scored the same way
-on games it did not win its place with: every panel replays `best.pt` over the panel's own
-anchor games (same seeds and counts) and pools the result per anchor in `best.json`
-(`remeasured`). `best_score` is the maximin of that pool and `best_n` its game count, so the
-bar is the stored checkpoint's measured strength, which sharpens with every panel, and not
-the highest of many ~100-game panels. best.pt rolls when a panel's score beats `best_score`
-by more than two standard errors of the difference between the two rates. The replay doubles
-a panel's anchor games. A `best.json` written without `best_n` is superseded by the next
-panel, and a `best.pt` of another observation layout is not replayed.
+on games it did not win its place with: every panel has `best.pt` play as many anchor games
+again, on a seed band of their own per replay (a panel's seeds are fixed, so its own games
+would only reproduce the winning score), and pools the result per anchor in `best.json`
+(`remeasured`, `replays`). `best_score` is the maximin of that pool and `best_n` its game
+count, so the bar is the stored checkpoint's measured strength, which sharpens with every
+panel, and not the highest of many ~100-game panels. best.pt rolls when a panel's score
+beats `best_score` by more than two standard errors of the difference between the two
+rates. The replay doubles a panel's anchor games. A `best.json` written without `best_n`,
+or a `best.pt` that is missing, of another observation layout, or not the checkpoint
+`best.json` names (`it`), is superseded by the next panel.
 
 ### 3.4 The harvest — why win-rates are "out of more than 100"
 
@@ -1195,11 +1197,17 @@ took eight times the probability of a single Day's Undoing at equal logits.
 
 **Each set is built one way** (`spaces/compound.py`). A compound pick that ends in a
 set (discards, attackers, a blocker assignment, a Fact or Fiction split) offers one
-action order per result: discards and attackers are picked in list order; a blocker
-assignment names an attacker and then at least one blocker for it, attackers in list
-order; a split assigns the cards in list order, the first to pile 1, and a copy of a
-card already in pile 2 goes to pile 2. Otherwise n! orders of the same set (or both
-labellings of one split) were distinct trajectories with the same outcome.
+action sequence per distinct result. The pick order is list order with identical
+items brought together. Discards and attackers are picked forward through it. A
+blocker assignment names an attacker and then at least one blocker for it, attackers
+forward through their pick order; identical attackers take their blocker sequences
+in non-decreasing order, so swapping two of them is not a second assignment. A split
+assigns one class of identical cards at a time, pile-1 copies first, and while every
+class so far is split evenly pile 2 takes no more copies of the next than pile 1 (the
+piles are interchangeable). Otherwise n! orders of the same set, or both labellings
+of one split, were distinct trajectories with the same outcome.
+`tests/test_compound_canonical.py` enumerates every path of small cases: each result
+is reached exactly once and no build dead-ends.
 
 **Which decisions reach the policy** (`env/driver.py`, `env/aec_env.py`,
 `spaces/masking.py`):
@@ -1316,8 +1324,10 @@ entries underflow to exactly zero probability and entropy stays clean.
 - **Failure handling**: an optimizer step whose gradient norm is not finite is
   dropped and logged (`[update] ... dropped`), so one bad minibatch cannot put NaN
   in the weights and the checkpoints after it. A game that raises in a worker comes
-  back empty with its traceback in the log (`[collect] game skipped`); the run stops
-  if more than four games and 0.1% of all games have done so. A dead worker rebuilds
+  back empty with its traceback in the log (`[collect] game skipped`). Once more than
+  four games and 0.1% of all games have done so (the count rides in the checkpoint),
+  the trainer saves and exits with code 3, which the launcher does not resume. A dead
+  worker rebuilds
   the pool once and replays every chunk it took down. When the collector gives up
   (or the inference server is gone) the trainer saves the state at that iteration
   boundary and exits non-zero, and `deploy/fishrl-pc.sh` resumes it after 30 s
@@ -1325,8 +1335,8 @@ entries underflow to exactly zero probability and entropy stays clean.
   session.
 - **Frozen anchor**: a report-time save pairs the current policy with the previous
   report's, which is the pair the eval panel plays as "vs frozen self"; the anchor
-  rolls forward after the save (`at_report` in the payload tells a resume to do the
-  same).
+  rolls forward after the save. `at_report` in the payload tells a resume to roll it
+  before its first update, so a save written before then still holds that pair.
 - **Systems**: bf16 autocast on CUDA (`--amp`), optional `torch.compile`, telemetry
   accumulated on the device, and the gradient-noise-scale probe only every
   `--gns-every` iterations. `torch.compile` builds one graph per token width plus one

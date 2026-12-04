@@ -15,6 +15,8 @@ and lives in the env (NOT in the serialized game state) until it finalizes.
 """
 from __future__ import annotations
 
+import collections
+
 import numpy as np
 
 from fishrl.forgetful_fish import engine as E
@@ -45,10 +47,17 @@ class CompoundBuilder:
         # interchangeable items (two Islands to discard, two revealed copies to
         # split): only the first still-open one of each class is offered
         self.keys = compound_keys(g, pend, self.items)
+        # pick order for decisions whose result is a set: list order with identical
+        # items brought together, so a forward-only pass builds each set one way
+        self.seq = _grouped(self.keys, min(len(self.items), A.CMP_K))
+        self.pos = {i: p for p, i in enumerate(self.seq)}
+        self.rank = _ranks(self.keys, self.seq)
         if ptype == "declare_blockers":
             self.attackers = b_items
             self.attacker_keys = [card_key(g.objects[a]) if g is not None and a in g.objects
                                   else ("iid", a) for a in b_items]
+            self.aseq = _grouped(self.attacker_keys, min(len(b_items), A.CMP_K))
+            self.apos = {j: p for p, j in enumerate(self.aseq)}
 
         # builder accumulators
         self.top: list[str] = []          # scry
@@ -82,54 +91,121 @@ class CompoundBuilder:
                 if self.items[i] not in self.order:
                     m[A.aid("PICK_A", i)] = 1
         elif t == "discard":
-            # A discard is a set: picks go in list order, leaving enough cards after
-            # each to finish, so one set is one sequence of picks.
-            start = self.items.index(self.order[-1]) + 1 if self.order else 0
+            # A discard is a set: picks go forward through the pick order, leaving
+            # enough cards after each to finish, so one set is one sequence of picks.
+            start = self.pos[self.items.index(self.order[-1])] + 1 if self.order else 0
             last = n - (self.count - len(self.order))
-            for i in range(start, last + 1):
-                m[A.aid("PICK_A", i)] = 1
+            for p in range(start, last + 1):
+                m[A.aid("PICK_A", self.seq[p])] = 1
         elif t == "declare_attackers":
-            # ADD only (no toggle-off to oscillate on), in list order: a set of
-            # attackers is one sequence of picks.
-            start = self.items.index(self.attacking[-1]) + 1 if self.attacking else 0
-            for i in range(start, n):
-                m[A.aid("PICK_A", i)] = 1
+            # ADD only (no toggle-off to oscillate on), forward through the pick
+            # order: a set of attackers is one sequence of picks.
+            start = self.pos[self.items.index(self.attacking[-1])] + 1 if self.attacking else 0
+            for p in range(start, n):
+                m[A.aid("PICK_A", self.seq[p])] = 1
             m[A.aid("COMMIT")] = 1
         elif t == "declare_blockers":
             # Focusing an attacker (PICK_B) commits to blocking it: the next action
-            # assigns a blocker. Focus moves forward only, to the first of each run of
-            # identical attackers, so a block assignment has one way of being built.
-            free = [i for i in range(n) if i not in self.used_blockers]
+            # assigns a blocker. Focus moves forward through the attackers' pick
+            # order, to the first of each class of identical attackers, and only to
+            # one that has a blocker to take (see _open_blockers), so an assignment
+            # has one way of being built.
             sel = self.sel_attacker
-            focused_empty = sel is not None and not self.blocks.get(self.attackers[sel])
+            unfinished = sel is not None and (not self.blocks.get(self.attackers[sel])
+                                              or self._behind(sel))
             if sel is not None:
-                for i in free:
+                for i in self._open_blockers(sel):
                     m[A.aid("PICK_A", i)] = 1
-            if not focused_empty:
-                if free:
-                    seen = set()
-                    for j in range(0 if sel is None else sel + 1,
-                                   min(len(self.attackers), A.CMP_K)):
-                        if self.attacker_keys[j] not in seen:
-                            m[A.aid("PICK_B", j)] = 1
-                        seen.add(self.attacker_keys[j])
+            if not unfinished:
+                seen = set()
+                for p in range(0 if sel is None else self.apos[sel] + 1, len(self.aseq)):
+                    j = self.aseq[p]
+                    if self.attacker_keys[j] not in seen and self._open_blockers(j):
+                        m[A.aid("PICK_B", j)] = 1
+                    seen.add(self.attacker_keys[j])
                 m[A.aid("COMMIT")] = 1
         elif t == "fof_split":
-            # Cards are assigned in list order. The first goes to pile 1 (the piles
-            # are interchangeable), and a copy of a card already in pile 2 follows it
-            # there, so a split has one way of being built.
-            i = next((k for k in range(n) if self.items[k] not in self.assigned), None)
-            if i is not None:
-                twin_in_2 = self.keys is not None and any(
-                    self.keys[k] == self.keys[i] and self.items[k] in self.pile2
-                    for k in range(i))
-                if not twin_in_2:
+            # Cards are assigned in pick order, one class of identical cards at a
+            # time: its pile-1 copies first, then its pile-2 copies. The piles are
+            # interchangeable, so while every class so far is split evenly, pile 2
+            # may not take more copies of the next one than pile 1 has. A split then
+            # has one way of being built.
+            p = next((q for q in range(n) if self.items[self.seq[q]] not in self.assigned), None)
+            if p is not None:
+                i = self.seq[p]
+                k1, k2, left = self._class_counts(p)
+                if k2 == 0:
                     m[A.aid("PICK_A", i)] = 1   # pile 1
-                if self.assigned:
+                if k2 > 0 or not self._even_so_far(p) or left <= k1:
                     m[A.aid("PICK_B", i)] = 1   # pile 2
         if self.keys is not None and t != "fof_split":
             self._dedupe(m, n, both=t == "scry")
         return m
+
+    def _same(self, p: int, q: int) -> bool:
+        """Whether pick-order positions p and q hold identical items."""
+        return self.keys is not None and self.keys[self.seq[p]] == self.keys[self.seq[q]]
+
+    def _class_counts(self, p: int) -> tuple:
+        """For the class of the fof_split item at pick-order position p: copies in
+        pile 1, copies in pile 2, and copies not yet assigned (this one included)."""
+        k1 = k2 = left = 0
+        for q in range(len(self.seq)):
+            if q != p and not self._same(p, q):
+                continue
+            iid = self.items[self.seq[q]]
+            if iid not in self.assigned:
+                left += 1
+            elif iid in self.pile2:
+                k2 += 1
+            else:
+                k1 += 1
+        return k1, k2, left
+
+    def _even_so_far(self, p: int) -> bool:
+        """Whether every class before position p's has as many copies in pile 2 as
+        in pile 1 (the piles cannot yet be told apart)."""
+        q = 0
+        while q < p and not self._same(p, q):
+            k1, k2, _left = self._class_counts(q)
+            if k1 != k2:
+                return False
+            q += k1 + k2
+        return True
+
+    def _twin_ranks(self, j: int) -> tuple:
+        """(classes of attacker j's blockers so far, classes of the blockers of the
+        identical attacker before it in pick order; None when there is none)."""
+        rank = lambda ids: [self.rank[self.items.index(b)] for b in ids]   # noqa: E731
+        mine = rank(self.blocks.get(self.attackers[j]) or [])
+        p = self.apos[j]
+        if p == 0 or self.attacker_keys[self.aseq[p - 1]] != self.attacker_keys[j]:
+            return mine, None
+        return mine, rank(self.blocks.get(self.attackers[self.aseq[p - 1]]) or [])
+
+    def _behind(self, j: int) -> bool:
+        """Whether attacker j's blockers so far are only the start of its twin's."""
+        mine, twin = self._twin_ranks(j)
+        return twin is not None and len(mine) < len(twin) and mine == twin[:len(mine)]
+
+    def _open_blockers(self, j: int) -> list:
+        """Free blockers attacker j may take next. Identical attackers are
+        interchangeable, so their blocker sequences are built in non-decreasing order
+        (by class, in pick order): swapping two of them is not a second assignment.
+        A blocker that only matches the twin's is offered when the rest can still
+        match or pass it."""
+        free = [i for i in self.seq if i not in self.used_blockers]
+        if not self._behind(j):
+            return free
+        mine, twin = self._twin_ranks(j)
+        k = len(mine)
+        out = []
+        for i in free:
+            r = self.rank[i]
+            if r > twin[k] or (r == twin[k] and _can_follow(
+                    [self.rank[x] for x in free if x != i], twin[k + 1:])):
+                out.append(i)
+        return out
 
     def _dedupe(self, m, n: int, both: bool) -> None:
         """Keep PICK_A (and PICK_B when it addresses the same item) on the first open
@@ -269,3 +345,35 @@ class CompoundBuilder:
         if not ok:
             raise RuntimeError("compound completion rejected by engine — malformed builder")
         return True
+
+
+def _grouped(keys, n: int) -> list:
+    """Indices 0..n-1 in list order, except that each item follows the earlier items
+    identical to it (same key)."""
+    if keys is None:
+        return list(range(n))
+    first: dict = {}
+    for i in range(n):
+        first.setdefault(keys[i], i)
+    return sorted(range(n), key=lambda i: (first[keys[i]], i))
+
+
+def _ranks(keys, seq: list) -> dict:
+    """Item index -> its class's place in pick order (identical items share one)."""
+    if keys is None:
+        return {i: p for p, i in enumerate(seq)}
+    first: dict = {}
+    return {i: first.setdefault(keys[i], p) for p, i in enumerate(seq)}
+
+
+def _can_follow(free: list, target: list) -> bool:
+    """Whether blockers of the classes in `free` can spell a sequence that is not
+    below `target` (matching it throughout, or passing it at some place)."""
+    left = collections.Counter(free)
+    for r in target:
+        if any(c and f > r for f, c in left.items()):
+            return True
+        if not left[r]:
+            return False
+        left[r] -= 1
+    return True

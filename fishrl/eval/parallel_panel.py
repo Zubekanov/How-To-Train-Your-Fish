@@ -33,9 +33,10 @@ from concurrent.futures import ProcessPoolExecutor
 # checkpoint itself just played. Harvested training-window games sharpen the published
 # curves but were played by earlier policies, so they say nothing about this file.
 # The stored best is judged the same way, on games it did not win its place with:
-# every panel replays best.pt on the panel's own games (same seeds and counts), and
-# best.json pools those replays per anchor (`remeasured`). Its `best_score` is the
-# maximin of that pool, so the bar is the incumbent's measured strength, not the
+# every panel has best.pt play as many anchor games again on seeds of their own (a
+# panel's seeds are fixed, so its own games would only reproduce the winning score),
+# and best.json pools those replays per anchor (`remeasured`). Its `best_score` is
+# the maximin of that pool, so the bar is the incumbent's measured strength, not the
 # luckiest of many ~100-game panels. best.pt rolls when a panel's score beats it by
 # more than two standard errors of the difference.
 # best.pt is a full, resume-able checkpoint (same schema as latest.pt); best.json
@@ -270,16 +271,21 @@ def _write_meta(meta_path: str, meta: dict) -> None:
     replace_with_retry(tmp, meta_path)                # Windows: tolerate a monitor read
 
 
+REPLAY_SEED_STRIDE = 1_000_003     # replay k of a stored best plays seeds base + k * stride
+
+
 def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool:
     """If this panel's maximin score (see best_score) beats the stored best by more
     than the noise (see beats), persist the *evaluated* payload to best.pt and record
     the panel in best.json. Returns True iff a new best was written.
 
-    `replay(best_path, counts)` plays the stored best over this panel's games and
-    returns its {anchor: [wins, games]} (None when best.pt cannot be played). The
-    result is pooled into best.json's `remeasured`, and the stored `best_score` /
-    `best_n` become the maximin of that pool: the score that won the place is used
-    only until the first replay.
+    `replay(best_path, counts, shift)` has the stored best play that many anchor
+    games on seeds shifted by `shift`, and returns {"it": its iteration, "fresh":
+    {anchor: [wins, games]}}, or None when best.pt cannot be played. Each replay is
+    pooled into best.json's `remeasured`, and the stored `best_score` / `best_n`
+    become the maximin of that pool. When best.pt is missing, unplayable or not the
+    checkpoint best.json describes, there is nothing to hold the panel against and
+    it becomes the best.
 
     Saves the in-memory `payload` (the checkpoint we just evaluated) rather than re-reading
     latest.pt -- the trainer overwrites latest.pt every ~15 min and a panel takes minutes, so
@@ -301,54 +307,65 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
     score, low_anchor, n = best_score(r)
     if n == 0:
         return False
-    if prev is not None and prev.get("best_n"):
-        again = (replay(best_path, {k: wn[1] for k, wn in r["fresh"].items()})
-                 if replay is not None and os.path.exists(best_path) else None)
-        if again:
+    if prev is not None and not prev.get("best_n"):
+        prev = None
+    if prev is not None and replay is not None:
+        k = int(prev.get("replays", 0)) + 1
+        again = (replay(best_path, {a: wn[1] for a, wn in r["fresh"].items()},
+                        k * REPLAY_SEED_STRIDE) if os.path.exists(best_path) else None)
+        if again is None or again["it"] != prev.get("it"):
+            prev = None
+        else:
             pool = prev.get("remeasured") or {}
-            for k, (w, g) in again.items():
-                e = pool.setdefault(k, [0, 0])
+            for a, (w, g) in again["fresh"].items():
+                e = pool.setdefault(a, [0, 0])
                 e[0] += int(w)
                 e[1] += int(g)
             p_score, p_low, p_n = best_score({"fresh": pool})
-            prev.update(remeasured=pool, best_score=p_score, best_low_anchor=p_low,
-                        best_n=p_n)
+            prev.update(remeasured=pool, replays=k, best_score=p_score,
+                        best_low_anchor=p_low, best_n=p_n)
             _write_meta(meta_path, prev)
-        if not beats(score, n, float(prev["best_score"]), int(prev["best_n"])):
-            return False
+    if prev is not None and not beats(score, n, float(prev["best_score"]),
+                                      int(prev["best_n"])):
+        return False
 
-    save_checkpoint(best_path, payload)
+    # best.json first: if the panel dies between the two writes, the next one finds
+    # a best.pt that is not the checkpoint best.json describes and starts over
     _write_meta(meta_path, {**r, "best_score": score, "best_low_anchor": low_anchor,
-                            "best_n": n, "remeasured": {},
+                            "best_n": n, "remeasured": {}, "replays": 0,
                             "best_metric": "maximin-scripted-anchors-fresh"})
+    save_checkpoint(best_path, payload)
     return True
 
 
-def _submit_anchors(ex, counts: dict, workers: int) -> dict:
+def _submit_anchors(ex, counts: dict, workers: int, shift: int = 0) -> dict:
     """The scripted-anchor games ({anchor: games}) onto `ex`: {anchor: [futures of wins]}.
-    Seeds and chunking depend only on the counts and the worker count, so two
-    checkpoints given the same arguments play the same games."""
+    Seeds and chunking depend only on the counts, the worker count and `shift`."""
     return {
-        "random":   [ex.submit(_task_random, s, c, SEED_RANDOM)
+        "random":   [ex.submit(_task_random, s, c, SEED_RANDOM + shift)
                      for s, c in _chunks(counts["random"], workers)],
-        "attacker": [ex.submit(_task_attacker, s, c, SEED_ATTACKER)
+        "attacker": [ex.submit(_task_attacker, s, c, SEED_ATTACKER + shift)
                      for s, c in _even_chunks(counts["attacker"], workers)],
-        "heuristic": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC)
+        "heuristic": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC + shift)
                       for s, c in _chunks(counts["heuristic"], workers)],
-        "heuristic11": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC11, "heuristic_1_1")
+        "heuristic11": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC11 + shift,
+                                  "heuristic_1_1")
                         for s, c in _chunks(counts["heuristic11"], workers)],
-        "heuristic12": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC12, "heuristic_1_2")
+        "heuristic12": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC12 + shift,
+                                  "heuristic_1_2")
                         for s, c in _chunks(counts["heuristic12"], workers)],
-        "heuristic13": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC13, "heuristic_1_3")
+        "heuristic13": [ex.submit(_task_heuristic, s, c, SEED_HEURISTIC13 + shift,
+                                  "heuristic_1_3")
                         for s, c in _chunks(counts["heuristic13"], workers)],
     }
 
 
-def replay_anchors(ckpt_path: str, counts: dict, workers: int, max_decisions: int,
-                   affinity: str = "") -> dict | None:
-    """{anchor: [wins, games]} of the checkpoint at `ckpt_path` over the scripted-anchor
-    games a panel with these counts plays. None when the file does not load or was
-    written under another observation layout (its policy cannot read today's games)."""
+def replay_anchors(ckpt_path: str, counts: dict, shift: int, workers: int,
+                   max_decisions: int, affinity: str = "") -> dict | None:
+    """The checkpoint at `ckpt_path` over {anchor: games} scripted-anchor games on
+    seeds shifted by `shift`: {"it": its iteration, "fresh": {anchor: [wins, games]}}.
+    None when the file does not load or was written under another observation layout
+    (its policy cannot read today's games)."""
     from fishrl.obs.encoder import LAYOUT_ID
     from fishrl.train.checkpoint import load_checkpoint
     from fishrl.train.pcollect import parse_affinity
@@ -363,9 +380,10 @@ def replay_anchors(ckpt_path: str, counts: dict, workers: int, max_decisions: in
                              initargs=(pl["config"], pl["models"], pl["frozen"], max_decisions,
                                        parse_affinity(affinity)))
     try:
-        futs = _submit_anchors(ex, counts, workers)
-        return {k: [int(sum(f.result() for f in futs[k])), int(counts[k])]
-                for k in HARVEST_ANCHORS}
+        futs = _submit_anchors(ex, counts, workers, shift)
+        return {"it": int(pl.get("done", 0)),
+                "fresh": {k: [int(sum(f.result() for f in futs[k])), int(counts[k])]
+                          for k in HARVEST_ANCHORS}}
     finally:
         ex.shutdown(wait=True)
 
@@ -387,8 +405,8 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     -- more samples, not a cheaper panel. Consumers see one number per anchor either
     way. No harvest -> plain full-target panel, the historic behaviour.
 
-    When `save_best`, also replay the stored best.pt over this panel's anchor games
-    and roll it (see best_score / beats: the MAXIMIN anchor win-rate over this panel's
+    When `save_best`, also have the stored best.pt play as many anchor games on
+    seeds of their own and roll it (see best_score / beats: the MAXIMIN anchor win-rate over this panel's
     fresh games, against the stored best's replays, by more than the noise) next to
     the checkpoint; the returned dict carries `new_best` (bool)."""
     import torch  # noqa: F401  (ensure torch import cost is paid in the parent too)
@@ -470,8 +488,8 @@ def parallel_panel(ckpt_path: str, n_games: int = 100, max_workers: int | None =
     if save_best:
         r["new_best"] = _maybe_save_best(
             os.path.dirname(os.path.abspath(ckpt_path)), pl, r,
-            replay=lambda path, counts: replay_anchors(path, counts, workers, max_decisions,
-                                                       affinity))
+            replay=lambda path, counts, shift: replay_anchors(
+                path, counts, shift, workers, max_decisions, affinity))
         r["took_s"] = time.perf_counter() - t0        # the stored best's replay included
     return r
 

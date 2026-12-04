@@ -12,7 +12,8 @@ import os
 import pytest
 
 from fishrl.eval.metrics import seat_diag_rates
-from fishrl.eval.parallel_panel import (BEST, BEST_META, _even_chunks, _maybe_save_best,
+from fishrl.eval.parallel_panel import (BEST, BEST_META, REPLAY_SEED_STRIDE, _even_chunks,
+                                        _maybe_save_best,
                                         best_score, find_harvest, parallel_panel,
                                         plan_topup)
 from fishrl.train import checkpoint as ckpt
@@ -118,30 +119,52 @@ def test_maybe_save_best_keeps_the_highest_maximin(tmp_path):
 
 
 def test_the_stored_best_is_judged_on_its_replays(tmp_path):
-    # The panel that won the place scored 0.30; replayed on later panels' games the
-    # stored best wins 0.20. The bar a new panel must clear is the pooled replays,
-    # which sharpen with every panel, not the score that was selected for being high.
+    # The panel that won the place scored 0.30; replayed on fresh seeds the stored
+    # best wins 0.20. The bar a new panel must clear is the pooled replays, which
+    # sharpen with every panel, not the score that was selected for being high.
     import torch
     d = str(tmp_path)
     bpt, bjson = os.path.join(d, BEST), os.path.join(d, BEST_META)
     seen = []
 
-    def replay(path, counts):
-        seen.append((path, dict(counts)))
-        return {k: [n // 5, n] for k, n in counts.items()}
+    def replay(path, counts, shift):
+        seen.append((path, dict(counts), shift))
+        return {"it": 7, "fresh": {k: [n // 5, n] for k, n in counts.items()}}
 
-    assert _maybe_save_best(d, {"tag": "a"}, _row(heuristic=160, heuristic13=60), replay) is True
+    row = lambda wins: {**_row(heuristic=160, heuristic13=wins), "it": 7}   # noqa: E731
+    assert _maybe_save_best(d, {"tag": "a"}, row(60), replay) is True
     assert seen == []                                    # nothing stored to replay yet
-    assert _maybe_save_best(d, {"tag": "b"}, _row(heuristic=160, heuristic13=54), replay) is False
-    assert seen == [(bpt, {"heuristic": 200, "heuristic13": 200})]
+    assert _maybe_save_best(d, {"tag": "b"}, row(54), replay) is False
+    counts = {"heuristic": 200, "heuristic13": 200}
+    assert seen == [(bpt, counts, REPLAY_SEED_STRIDE)]
     meta = json.load(open(bjson))
     assert meta["best_score"] == 0.20 and meta["best_n"] == 200
     assert meta["remeasured"]["heuristic13"] == [40, 200]
-    # 0.30 against 0.20 over the 400 pooled replay games: beyond two standard errors
-    assert _maybe_save_best(d, {"tag": "c"}, _row(heuristic=160, heuristic13=60), replay) is True
+    # 0.30 against 0.20 over the 400 pooled replay games: beyond two standard errors;
+    # the second replay played its own seeds
+    assert _maybe_save_best(d, {"tag": "c"}, row(60), replay) is True
+    assert seen[1] == (bpt, counts, 2 * REPLAY_SEED_STRIDE)
     meta = json.load(open(bjson))
-    assert meta["best_score"] == 0.30 and meta["remeasured"] == {}
+    assert meta["best_score"] == 0.30 and meta["remeasured"] == {} and meta["replays"] == 0
     assert torch.load(bpt, weights_only=False)["tag"] == "c"
+
+
+def test_a_best_that_cannot_be_replayed_is_replaced(tmp_path):
+    # best.pt gone, unplayable, or not the checkpoint best.json describes (a panel
+    # killed between its two writes): nothing to hold the new panel against.
+    import torch
+    d = str(tmp_path)
+    bpt = os.path.join(d, BEST)
+    row = lambda it: {**_row(heuristic=160, heuristic13=60), "it": it}      # noqa: E731
+    low = lambda it: {**_row(heuristic=160, heuristic13=20), "it": it}      # noqa: E731
+    assert _maybe_save_best(d, {"tag": "a"}, row(7), lambda *a: None) is True
+    assert _maybe_save_best(d, {"tag": "b"}, low(8), lambda *a: None) is True
+    assert torch.load(bpt, weights_only=False)["tag"] == "b"
+    other = lambda path, counts, shift: {"it": 3, "fresh": {k: [n, n] for k, n in counts.items()}}  # noqa: E731
+    assert _maybe_save_best(d, {"tag": "c"}, low(9), other) is True
+    os.remove(bpt)
+    assert _maybe_save_best(d, {"tag": "d"}, low(10), other) is True
+    assert json.load(open(os.path.join(d, BEST_META)))["it"] == 10
 
 
 def test_maybe_save_best_reseeds_over_a_meta_without_game_counts(tmp_path):
@@ -275,15 +298,38 @@ def test_parallel_panel_reproducible_and_wellformed(tmp_path):
 
 
 @slow
-def test_a_panel_replays_the_stored_best_on_its_own_games(tmp_path):
-    """The stored best is the same checkpoint here, so its replay of the panel's games
-    reproduces the panel's own wins, and equal strength does not roll best.pt."""
+def test_a_panel_replays_the_stored_best_on_other_seeds(tmp_path):
+    """The stored best is the same checkpoint here. Its replay plays as many games per
+    anchor as the panel but on its own seeds, so it is a second measurement and not a
+    copy of the panel's, and equal strength does not roll best.pt."""
     cfg = Config(seed=0)
     path = str(tmp_path / "latest.pt")
     _write_ckpt(path, cfg)
-    kw = dict(n_games=8, max_workers=3, max_decisions=30, save_best=True)
+    kw = dict(n_games=24, max_workers=3, max_decisions=60, save_best=True)
     assert parallel_panel(path, **kw)["new_best"] is True
     r = parallel_panel(path, **kw)
     assert r["new_best"] is False
     meta = json.load(open(str(tmp_path / BEST_META)))
-    assert meta["remeasured"] == r["fresh"]
+    assert meta["replays"] == 1 and meta["it"] == r["it"]
+    assert {k: wn[1] for k, wn in meta["remeasured"].items()} == \
+        {k: wn[1] for k, wn in r["fresh"].items()}
+
+
+def test_replay_games_share_no_seed_with_the_panel():
+    from fishrl.eval.parallel_panel import HARVEST_ANCHORS, _submit_anchors
+
+    class Recorder:
+        def __init__(self):
+            self.seeds = set()
+
+        def submit(self, fn, start, count, seed, *rest):
+            self.seeds |= {(fn.__name__, rest, seed + start + i) for i in range(count)}
+
+    counts = {k: 100 for k in HARVEST_ANCHORS}
+    panel, first, second = Recorder(), Recorder(), Recorder()
+    _submit_anchors(panel, counts, 12)
+    _submit_anchors(first, counts, 12, REPLAY_SEED_STRIDE)
+    _submit_anchors(second, counts, 12, 2 * REPLAY_SEED_STRIDE)
+    assert len(panel.seeds) == len(first.seeds) == 600
+    assert not (panel.seeds & first.seeds or panel.seeds & second.seeds
+                or first.seeds & second.seeds)

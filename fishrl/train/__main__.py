@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
 
 from fishrl.train.threads import DEFAULT_RESERVE, preconfigure
@@ -23,7 +24,8 @@ _N_THREADS = preconfigure()
 from fishrl.eval.metrics import collect_eval_batch, critic_metrics, panel_winrates     # noqa: E402
 from fishrl.train import checkpoint as ckpt                                            # noqa: E402
 from fishrl.train.config import Config, resolve_device                                 # noqa: E402
-from fishrl.train.train_loop import build_models, config_from_checkpoint, train         # noqa: E402
+from fishrl.train.train_loop import (GAME_ERRORS_EXIT, TooManyGameErrors,               # noqa: E402
+                                     build_models, config_from_checkpoint, train)
 
 def main():
     ap = argparse.ArgumentParser(description="Self-play training for fishrl.")
@@ -308,9 +310,13 @@ def main():
         print(f"[{time.strftime('%m-%d %H:%M')}] {s}", flush=True)
 
     max_seconds = args.max_hours * 3600.0 if args.max_hours else None
-    models = train(cfg, build_models(cfg), log=_log,
-                   max_seconds=max_seconds,
-                   resume_path=latest if resume else None, checkpoint_path=latest)
+    try:
+        models = train(cfg, build_models(cfg), log=_log,
+                       max_seconds=max_seconds,
+                       resume_path=latest if resume else None, checkpoint_path=latest)
+    except TooManyGameErrors as e:
+        print(f"[collect] {e}; ending the session", flush=True)
+        sys.exit(GAME_ERRORS_EXIT)
     print(f"saved checkpoint -> {latest}", flush=True)
 
     # higher-game-count final readout for bounded runs (the in-loop status lines use fewer

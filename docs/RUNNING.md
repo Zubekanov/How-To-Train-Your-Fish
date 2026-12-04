@@ -168,7 +168,8 @@ It starts the `fishrl.serve` dashboard (with the "End training session" button) 
 workers, the GPU inference server and `--compile`. Ctrl-C checkpoints and keeps the dashboard
 up until Enter; the dashboard button closes everything. A trainer that dies any other way is
 resumed from `latest.pt` after 30 s, each restart is appended to `<ckpt-dir>/restarts.log`,
-and three deaths in a row within five minutes of starting end the session. `FISHRL_PY` and
+and three deaths in a row within five minutes of starting end the session, as does the
+trainer's exit code 3 (too many games raised in the workers). `FISHRL_PY` and
 `FISHRL_CKPT` override the interpreter (`~/.venv/bin/python`) and the lineage dir.
 
 A `Restart=always` systemd **system** service (`/etc/systemd/system/fishrl-selfplay.service`,
@@ -204,8 +205,9 @@ journalctl -u fishrl-eval.service -f
 
 **Best checkpoint.** Each panel also rolls `<ckpt-dir>/best.pt` (a full, resume-able snapshot; the
 winning panel is recorded in `best.json`). A panel's score is its lowest win-rate over the scripted
-anchors, counted on the games the panel played itself. Each panel also replays the stored best on
-those same games and pools the results in `best.json` (`remeasured`); the new checkpoint replaces
+anchors, counted on the games the panel played itself. Each panel also has the stored best play as
+many games again on seeds of their own and pools the results in `best.json` (`remeasured`); the new
+checkpoint replaces
 the stored best when its score is higher than the pooled one by more than two standard errors of
 the difference. It is saved from the in-memory payload that was just evaluated, so it always
 matches the reported rate even though the trainer overwrites `latest.pt` mid-eval. Pass

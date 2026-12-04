@@ -144,6 +144,15 @@ def _set_rng_state(rng: dict) -> None:
         torch.cuda.set_rng_state_all([s.cpu() for s in rng["cuda"]])
 
 
+class TooManyGameErrors(RuntimeError):
+    """More games raised in the workers than a rare engine fault explains. A restart
+    would play into the same fault, so the launcher does not resume this exit
+    (GAME_ERRORS_EXIT)."""
+
+
+GAME_ERRORS_EXIT = 3
+
+
 def train(cfg: Config, models: Models | None = None, log=print,
           max_seconds: float | None = None, resume_path: str | None = None,
           checkpoint_path: str | None = None) -> Models:
@@ -290,6 +299,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     report_n = 0                 # status reports emitted this run (league_every phase)
     game_errors = 0              # games a worker returned empty after an exception
     saved_done = -1              # iteration count of the newest save
+    roll_pending = False         # resumed from a report-time save, anchor not yet rolled
 
     def total_elapsed() -> float:
         return elapsed_offset + (time.perf_counter() - run_start)
@@ -299,9 +309,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "format": ckpt.FORMAT,
             "config": _arch_record(cfg),
             "done": done, "elapsed": total_elapsed(), "frozen_it": frozen_it,
-            "report_n": report_n,
-            # a report-time save: the run rolled its anchor to `models` right after it
-            "at_report": at_report,
+            "report_n": report_n, "game_errors": game_errors,
+            # a report-time save: the run rolls its anchor to `models` before training on
+            "at_report": at_report or roll_pending,
             "warmup_done": True,
             "models": _model_state(m), "frozen": _model_state(frozen),
             "optim": {"actor": opt_actor.state_dict(), "critic": opt_critic.state_dict()},
@@ -763,15 +773,17 @@ def train(cfg: Config, models: Models | None = None, log=print,
             opt_actor.load_state_dict(payload["optim"]["actor"])
             opt_critic.load_state_dict(payload["optim"]["critic"])
             done = int(payload["done"])
-            if payload.get("at_report"):                # the anchor rolled after this save
-                frozen = _snapshot(m)
-                frozen_it = done
-            else:
-                frozen = copy.deepcopy(m)
-                _load_model_state(frozen, payload["frozen"])
-                frozen = _snapshot(frozen)
-                frozen_it = int(payload.get("frozen_it", done))
+            frozen = copy.deepcopy(m)
+            _load_model_state(frozen, payload["frozen"])
+            frozen = _snapshot(frozen)
+            frozen_it = int(payload.get("frozen_it", done))
+            # The saving run rolled its anchor to `models` right after a report-time
+            # save. This one does so before its first update, so a save made before
+            # then still carries the pair the file had.
+            roll_pending = bool(payload.get("at_report"))
             report_n = int(payload.get("report_n", 0))
+            game_errors = int(payload.get("game_errors", 0))
+            saved_done = done                           # the file just read is this state
             elapsed_offset = float(payload.get("elapsed", 0.0))
             _set_rng_state(payload["rng"])
             # Restore league continuity (EMA win-rates + past-self ring). Older
@@ -920,16 +932,20 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     # restart to resume.
                     log(f"[collect] failed at it={done} ({e!r}); checkpointing before exit")
                     _flush_ticks()
-                    _checkpoint()
+                    if saved_done != done:               # else the newest save is this state
+                        _checkpoint()
                     raise
-                for fail in pcol.pop_failures():
+                fails = pcol.pop_failures()
+                for fail in fails:
                     game_errors += 1
                     log(f"[collect] game skipped at it={done}: {fail['spec']} raised\n"
                         f"{fail['error']}")
-                    if game_errors > max(4, games_done // 1000):
-                        raise RuntimeError(
-                            f"{game_errors} games raised in {games_done} played; see the "
-                            f"[collect] tracebacks above")
+                if fails and game_errors > max(4, games_done // 1000):
+                    _flush_ticks()
+                    _checkpoint()                        # carries the count to a later resume
+                    raise TooManyGameErrors(
+                        f"{game_errors} games raised in {games_done} played; see the "
+                        f"[collect] tracebacks above")
             else:
                 specs, metas = _pspecs(done)
                 bufs = [play_spec(sp, m.actor, mt[1], max_decisions=cfg.max_decisions,
@@ -1015,6 +1031,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
             gc.collect(0)                       # reap ~100k Steps + 360 mappings now, off the seam
             if pcol is not None and blk_ids:
                 pcol.recycle(blk_ids)           # pooled blocks back to the workers
+            if roll_pending:
+                frozen, frozen_it, roll_pending = _snapshot(m), done, False
             ent = cfg.ent_coef(done)
             t_update = time.perf_counter()
             lr_s = set_lr(opt_actor, opt_critic, cfg, done)

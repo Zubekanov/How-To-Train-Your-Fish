@@ -145,7 +145,8 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     pkeys = [card_key(obj[iid]) for iid in me.hand[:A.HAND]]
     ckeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
     targeted = stack_targets(g)
-    bkeys = [card_key(obj[iid]) + (iid in targeted,) for iid in me.battlefield[:A.BF]]
+    bkeys = [("iid", iid) if iid in targeted else card_key(obj[iid])
+             for iid in me.battlefield[:A.BF]]
     for fam, keys in (("PLAY_HAND", pkeys), ("PLAY_HAND_ALT", pkeys), ("CYCLE_HAND", ckeys)):
         seen = set()
         for i, k in enumerate(keys):

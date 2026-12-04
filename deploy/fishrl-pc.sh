@@ -16,7 +16,8 @@
 #
 #  A trainer that dies any other way (a crash, the OOM killer) is resumed from
 #  $CKPT/latest.pt after 30 s. Three deaths in a row within 5 minutes of their
-#  start end the session instead: that is a fault a restart does not clear.
+#  start end the session instead: that is a fault a restart does not clear. So
+#  does the trainer's own exit for too many games raising in the workers.
 #
 #  Extra training flags pass through:   deploy/fishrl-pc.sh --max-hours 12
 #  Environment: FISHRL_PY (default ~/.venv/bin/python),
@@ -89,9 +90,11 @@ while :; do
         --collect-affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
         --pipeline-collect --infer-server --compile "$@"
     rc=$?
-    # 0: a requested stop or a reached cap. 2: bad arguments. 130/143: interrupted
-    # or terminated before the graceful handler was up. None of these is a crash.
-    case "$rc" in 0|2|130|143) break ;; esac
+    # 0: a requested stop or a reached cap. 2: bad arguments. 3: too many games
+    # raised in the workers (a fault a restart would play into again). 130/143:
+    # interrupted or terminated before the graceful handler was up. None of these
+    # is resumed.
+    case "$rc" in 0|2|3|130|143) break ;; esac
     [[ -f "$CKPT/TEARDOWN" ]] && break
     if (( SECONDS - started < 300 )); then
         early_deaths=$((early_deaths + 1))

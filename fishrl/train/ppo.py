@@ -198,18 +198,20 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
                 ((ploss - ent_coef * ent) * f).backward()
                 part = torch.stack([ploss.detach(), ent.detach(), kl, cf]) * f
                 st = part if st is None else st + part
-            if probe and epoch == 0:
+            flat = None
+            if probe and epoch == 0:                 # the gradient before clipping
                 with torch.no_grad():
                     flat = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p))
                                       .reshape(-1) for p in params_a])
-                    g_sum = flat.clone() if g_sum is None else g_sum.add_(flat)
-                    sq = flat.dot(flat)
-                    g_sq = sq if g_sq is None else g_sq + sq
-                    g_n += 1
             gn, bad = _clip_step(opt_actor, params_a, cfg.grad_clip_actor)
             dropped += bad
             if bad:
                 continue
+            if flat is not None:
+                g_sum = flat if g_sum is None else g_sum.add_(flat)
+                sq = flat.dot(flat)
+                g_sq = sq if g_sq is None else g_sq + sq
+                g_n += 1
             st = torch.cat([st, gn.reshape(1)])
             acc_a = st if acc_a is None else acc_a + st
             n_a += 1

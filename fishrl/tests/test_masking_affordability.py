@@ -346,6 +346,21 @@ def test_targeted_permanent_is_not_merged_with_its_twin():
     assert [draw(0), draw(1)] == [1, 1]
 
 
+def test_two_targeted_twins_are_two_choices():
+    """Two Islands, each the target of a different opposing spell: tapping one in
+    response is not tapping the other."""
+    g = _game()
+    a = _put(g, "Island", "Basic Land - Island")
+    b = _put(g, "Island", "Basic Land - Island")
+    _opposing_spell_targeting(g, a)
+    first = g.stack
+    _opposing_spell_targeting(g, b)
+    g.stack[0].stack_id = "s2"
+    g.stack = first + g.stack
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("TAP_LAND", i)]) for i in range(2)] == [1, 1]
+
+
 def test_targeted_mana_source_may_be_used_at_priority():
     """Svyelunite Temple targeted by an opposing spell: tapping it floats its mana and
     sacrificing it leaves the spell without a target. An untargeted source stays a

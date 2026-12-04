@@ -71,6 +71,10 @@ def test_constructed_scenario_resets_legally_and_ends_naturally(cls):
                  + len(g.library) + len(g.graveyard) + len(g.exile) + len(g.stack) + aside)
         assert total == len(g.objects), "zone conservation"
         assert all(g.objects[i].name == UNDOING for i in g.exile), "exile holds only Undoings"
+        on_bf = {i for s in g.players for i in g.players[s].battlefield}
+        assert not [i for i, o in g.objects.items()
+                    if i not in on_bf and (o.tapped or o.entered_this_turn)], \
+            "battlefield state on a card that is not there"
         _rollout(env, seed)
         assert env.g.result.get("status") in ("p1_wins", "p2_wins"), "must reach the engine's own result"
         assert env.winner == env.g.result.get("winner")

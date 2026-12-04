@@ -141,7 +141,7 @@ def test_trimmed_width_matches_the_full_forward():
     """Tokens are front-packed, so running only the first `width` slots (>= every
     row's token extent) gives the full-width outputs: the PPO update's length
     buckets and the trimmed inference rely on it."""
-    from fishrl.models.backbone import bucket_width, token_lengths
+    from fishrl.models.backbone import token_lengths
     torch.manual_seed(0)
     actor, critic = MaskedActor(**TINY).eval(), Critic(**TINY, hidden=(32,)).eval()
     x, m, c = _real_obs(seed=3, n=24)
@@ -150,7 +150,53 @@ def test_trimmed_width_matches_the_full_forward():
     assert wa < 95 and wc < 95                       # there is padding to skip
     with torch.no_grad():
         full_a, full_c = actor.log_probs(x, m), critic(c)
-        for w in (wa, bucket_width(wa, (48, 72))):
+        for w in (wa, min(b for b in (48, 72, 95) if b >= wa)):
             assert torch.allclose(actor.log_probs(x, m, w), full_a, atol=1e-5)
         assert torch.allclose(critic(c, wc), full_c, atol=1e-5)
-    assert bucket_width(10, (48, 72)) == 48 and bucket_width(73, (48, 72)) == 95
+
+
+def test_relational_bias_matches_the_dense_form():
+    """The attention logit of i on j is scale * q.k plus, per head, rel[layer, r, head]
+    on each relation that links i to j. Checked against a block run with that bias
+    built as a dense (B, H, L, L) matrix, on rows that have targets and blocks."""
+    import torch.nn.functional as Fn
+    from fishrl.models import backbone as BB
+    from fishrl.obs import encoder as E
+    torch.manual_seed(0)
+    bb = MaskedActor(**{**TINY, "layers": 2}).eval().backbone
+    x, _m, _c = _real_obs(seed=5, n=48)
+    rows = x[:, :E.TOKENS_DIM].reshape(x.shape[0], E.T_CARD, E.CARD_F).clone()
+    f, T = E.F, E.T_CARD
+    rows[:, 0, f["stk_id"]] = rows[:, 3, f["tgt_by"]] = 1.0          # token 0 targets token 3
+    rows[:, 1, f["stk_id"] + 2] = rows[:, 3, f["tgt_by"] + 2] = 1.0   # so does token 1
+    rows[:, 4, f["blocks"] + 1] = rows[:, 2, f["atk_id"] + 1] = 1.0   # token 4 blocks token 2
+    rows[:, :5, E.F_KNOWN] = 1.0
+    x = torch.cat([rows.reshape(x.shape[0], -1), x[:, E.TOKENS_DIM:]], 1)
+
+    def dense(bb, x):
+        rows, glob = bb.split(x)
+        B = rows.shape[0]
+        occ = ((rows[..., BB._OCC[0]] + rows[..., BB._OCC[1]]) > 0).to(rows.dtype)
+        seq = torch.cat([bb.cls(glob).unsqueeze(1), bb.card(rows) * occ.unsqueeze(-1)], 1)
+        L = T + 1
+        key_ok = torch.cat([occ.new_ones(B, 1), occ], 1)
+        mask = torch.zeros(B, 1, L, L).masked_fill(key_ok.view(B, 1, 1, L) == 0, float("-inf"))
+        st = torch.einsum("bik,bjk->bij", rows[..., BB._STK_ID], rows[..., BB._TGT_BY])
+        cb = torch.einsum("bik,bjk->bij", rows[..., BB._BLOCKS], rows[..., BB._ATK_ID])
+        rel = Fn.pad(torch.stack([st, st.transpose(1, 2), cb, cb.transpose(1, 2)], 1),
+                     (1, 0, 1, 0))                                   # (B, 4, L, L)
+        for li, blk in enumerate(bb.blocks):
+            bias = torch.einsum("rh,brij->bhij", bb.rel[li], rel) + mask
+            d, e = seq.shape[-1], seq.shape[-1] // blk.h
+            q, k, v = blk.qkv(blk.ln1(seq)).view(B, L, 3, blk.h, e).permute(2, 0, 3, 1, 4)
+            a = Fn.scaled_dot_product_attention(blk.q_ln(q), blk.k_ln(k), v, attn_mask=bias)
+            seq = seq + blk.proj(a.transpose(1, 2).reshape(B, L, d))
+            seq = seq + blk.ffn(blk.ln2(seq))
+        return bb.final_ln(seq)[:, 1:] * occ.unsqueeze(-1)
+
+    with torch.no_grad():
+        plain = bb(x)[0]
+        bb.rel.normal_(0.0, 1.0)
+        got, want = bb(x)[0], dense(bb, x)
+    assert (got - plain).abs().max() > 1e-2                  # the relations do something
+    assert torch.allclose(got, want, atol=2e-5), float((got - want).abs().max())

@@ -31,9 +31,12 @@ def scrub(o) -> None:
     """Reset the state a relocated card carries from wherever the snapshot left it:
     nobody knows it any more (card-level ``known_by`` feeds the opponent-hand
     visibility filter in the obs encoder — library knowledge is LibrarySlot-level
-    and untouched here), it bears no damage or counters, and any text-changing
-    effects (Vision Charm / Mind Bend / Crystal Spray) revert to the printed text."""
+    and untouched here), it is untapped and did not enter this turn, it bears no
+    damage or counters, and any text-changing effects (Vision Charm / Mind Bend /
+    Crystal Spray) revert to the printed text."""
     o.known_by = []
+    o.tapped = False
+    o.entered_this_turn = False
     o.damage_marked = 0
     o.counters = {}
     revert_text_changes(o)

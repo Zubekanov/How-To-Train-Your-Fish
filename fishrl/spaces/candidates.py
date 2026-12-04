@@ -21,14 +21,18 @@ COMPOUND_TYPES = ("scry", "reorder", "putback", "bottom", "discard",
                   "declare_attackers", "declare_blockers", "fof_split")
 
 
-def card_key(o) -> tuple:
+def card_key(o, own_turn: bool = False) -> tuple:
     """What makes two cards interchangeable as the object of an action: the same
     effective text and text-change history (a change reverts differently), and the
-    same per-object state."""
+    same per-object state. Having entered this turn tells two copies apart only for a
+    creature in its controller's turn (`own_turn`), where it decides whether the
+    creature can attack; the engine keeps the flag on every permanent until its
+    controller's next untap."""
     cnt = o.counters
+    sick = own_turn and bool(o.entered_this_turn) and "Creature" in (o.type_line or "")
     return (o.name, o.type_line, o.oracle_text, o.mana_cost, repr(o.text_changes),
             o.power, o.toughness, o.damage_marked, sum(cnt.values()) if cnt else 0,
-            bool(o.tapped), bool(o.entered_this_turn), bool(o.phased_out))
+            bool(o.tapped), sick, bool(o.phased_out))
 
 
 def hand_key(o, owner: str) -> tuple:
@@ -59,7 +63,7 @@ def target_key(g, iid) -> tuple:
         return ("iid", iid)
     if iid in stack_targets(g):
         return ("iid", iid)
-    return (pid,) + card_key(g.objects[iid])
+    return (pid,) + card_key(g.objects[iid], pid == g.active_player)
 
 
 def single_keys(g, pend, items: list) -> list | None:

@@ -145,7 +145,8 @@ def _dedupe_equivalent(g, viewer: str, m) -> None:
     pkeys = [card_key(obj[iid]) for iid in me.hand[:A.HAND]]
     ckeys = [hand_key(obj[iid], viewer) for iid in me.hand[:A.HAND]]
     targeted = stack_targets(g)
-    bkeys = [("iid", iid) if iid in targeted else card_key(obj[iid])
+    own_turn = viewer == g.active_player
+    bkeys = [("iid", iid) if iid in targeted else card_key(obj[iid], own_turn)
              for iid in me.battlefield[:A.BF]]
     for fam, keys in (("PLAY_HAND", pkeys), ("PLAY_HAND_ALT", pkeys), ("CYCLE_HAND", ckeys)):
         seen = set()
@@ -305,10 +306,22 @@ def _mana_options(g, viewer: str, exclude_iid):
     return opts
 
 
+def _mana_sink(g, viewer: str) -> bool:
+    """Whether the seat holds anything mana could pay for: a spell or a cycling card
+    in hand, or a permanent's ability with a cost."""
+    obj = g.objects
+    me = g.players[viewer]
+    if any(not _is_land_tl(obj[iid].type_line) or obj[iid].name in CYCLING for iid in me.hand):
+        return True
+    return any(not spec["adds"] and spec["cost"]
+               for iid in me.battlefield for spec in PERMANENT_ABILITIES.get(obj[iid].name, ()))
+
+
 def _mana_from_targeted(g, viewer: str, m) -> None:
     """At priority, a mana source that an opposing spell or ability targets may be
-    tapped or sacrificed for mana: the mana floats until the step ends, and a
-    sacrificed target leaves the spell with none."""
+    used before the spell takes it. Sacrificing it leaves the spell without a target.
+    Tapping it floats the mana until the step ends, which is a choice only for a seat
+    with something to spend it on."""
     pend = g.pending
     if pend is None or pend.player != viewer:
         return
@@ -316,13 +329,16 @@ def _mana_from_targeted(g, viewer: str, m) -> None:
                 for t in (so.targets or ())}
     if not targeted:
         return
+    obj = g.objects
+    sink = _mana_sink(g, viewer)
     slot = {iid: i for i, iid in enumerate(g.players[viewer].battlefield)}
     for iid, action, _sym, _amt in _mana_options(g, viewer, None):
         if iid not in targeted:
             continue
         if action[0] == "tap_land":
-            m[A.aid("TAP_LAND", slot[iid])] = 1
-        else:
+            if sink:
+                m[A.aid("TAP_LAND", slot[iid])] = 1
+        elif sink or PERMANENT_ABILITIES[obj[iid].name][action[1]]["sac"]:
             m[A.aid("ACTIVATE", slot[iid] * A.ABIL_SLOTS + action[1])] = 1
 
 

@@ -122,6 +122,30 @@ def test_identical_targets_share_one_slot():
     assert offered == [i1, i3, o1, f1, f2, f3]
 
 
+def test_a_permanent_that_entered_this_turn_is_its_older_twin():
+    """The engine keeps `entered_this_turn` until the controller's next untap. It
+    separates two copies only for a creature in its controller's own turn."""
+    g = _game()
+    g.active_player = "p1"
+    lands = [_put(g, "Island", "Basic Land - Island") for _ in range(2)]
+    fish = [_put(g, "Fish", "Creature") for _ in range(2)]
+    theirs = [_put(g, "Fish", "Creature", pid="p2") for _ in range(2)]
+    for pair in (lands, fish, theirs):
+        g.objects[pair[1]].entered_this_turn = True
+    _pay_pending(g, {}, 1)
+    m = M.atomic_mask(g, "p1")
+    assert [int(m[A.aid("TAP_LAND", i)]) for i in range(2)] == [1, 0]
+    legal = lands + fish + theirs
+    g.pending = PendingDecision(type="choose_targets", player="p1",
+                                context={"legal": legal, "count": 1})
+    m = M.atomic_mask(g, "p1")
+    offered = [legal[k] for k in range(len(legal)) if m[A.aid("PICK_SINGLE", k)]]
+    assert offered == [lands[0], fish[0], fish[1], theirs[0]]
+    from fishrl.spaces.candidates import compound_keys
+    block = PendingDecision(type="declare_blockers", player="p2", context={})
+    assert len(set(compound_keys(g, block, theirs))) == 1
+
+
 def test_mana_abilities_are_offered_only_inside_a_payment():
     g = _game()
     _put(g, "Svyelunite Temple", "Land")
@@ -357,21 +381,25 @@ def test_two_targeted_twins_are_two_choices():
     _opposing_spell_targeting(g, b)
     g.stack[0].stack_id = "s2"
     g.stack = first + g.stack
+    g.players["p1"].hand.append(_obj(g, "Day's Undoing", "Sorcery"))
     m = M.atomic_mask(g, "p1")
     assert [int(m[A.aid("TAP_LAND", i)]) for i in range(2)] == [1, 1]
 
 
 def test_targeted_mana_source_may_be_used_at_priority():
-    """Svyelunite Temple targeted by an opposing spell: tapping it floats its mana and
-    sacrificing it leaves the spell without a target. An untargeted source stays a
-    payment-only action."""
+    """Svyelunite Temple targeted by an opposing spell: sacrificing it leaves the spell
+    without a target, and tapping it floats its mana, which is offered to a seat with
+    something to spend mana on. An untargeted source stays a payment-only action."""
     g = _game()
     temple = _put(g, "Svyelunite Temple", "Land")
     _put(g, "Island", "Basic Land - Island")
     _opposing_spell_targeting(g, temple)
-    m = M.atomic_mask(g, "p1")
-    legal = sorted(A.decode(int(a)) for a in np.flatnonzero(m))
-    assert legal == [("ACTIVATE", 1), ("PASS", 0), ("TAP_LAND", 0)]
+    legal = lambda: sorted(A.decode(int(a)) for a in np.flatnonzero(M.atomic_mask(g, "p1")))  # noqa: E731
+    assert legal() == [("ACTIVATE", 1), ("PASS", 0)]
+    g.players["p1"].hand.append(_obj(g, "Island", "Basic Land - Island"))
+    assert legal() == [("ACTIVATE", 1), ("PASS", 0)]
+    g.players["p1"].hand.append(_obj(g, "Day's Undoing", "Sorcery"))   # castable once the stack clears
+    assert legal() == [("ACTIVATE", 1), ("PASS", 0), ("TAP_LAND", 0)]
     from fishrl.env.apply import apply_atomic
     assert apply_atomic(g, "p1", A.aid("ACTIVATE", 1))
     assert g.players["p1"].mana_pool.get("U") == 2 and temple in g.graveyard

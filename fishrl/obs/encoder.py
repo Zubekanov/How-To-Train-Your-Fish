@@ -82,7 +82,7 @@ CARD_FIELDS, CARD_F = _layout([
     ("focus", 1),
     ("stk_kind", len(STACK_KINDS)), ("stk_mode", len(MODE_VOCAB)), ("stk_id", L_STACK),
     ("stk_tgt_player", 2), ("stk_mine", 1), ("tgt_by", L_STACK),
-    ("lib", 8), ("lib_know", 4), ("gy", 2),
+    ("lib", 10), ("lib_know", 4), ("gy", 2),
     ("resolving", 1), ("casting", 1), ("cast_tgt", 1), ("txt_target", 1),
     ("cand_single", 1), ("cand_a", 1), ("cand_b", 1), ("placed_a", 1), ("placed_b", 1),
     ("place_pos", 1), ("cand_count", 1), ("trigger", 1),
@@ -184,24 +184,31 @@ def graveyard_order(items: list, n: int, name_of, type_of) -> list:
 # from an empty library is decided by (library_count mod 2) XOR (whose draw is next).
 # A ReLU net cannot extract parity from len/80 (probed: 0.508 vs a 0.514 base rate),
 # so the clock is handed over directly.
-def deckout_clock(g, viewer: str) -> tuple:
-    """(library_parity, next_drawer_is_viewer, viewer_decks_first), each 0/1; zero in
-    the pregame, where the play-order roll has not resolved.
+def next_drawer(g):
+    """The seat the next turn-draw belongs to, or None in the pregame, where the
+    play-order roll has not resolved.
 
-    The next turn-draw belongs to the active player only before their draw step: the
-    engine draws on entering it, so from the draw step on it is the opponent's. The
-    first player skips the draw of the game's first turn, so until that turn ends
-    the next draw is the second player's."""
+    It is the active player only before their draw step: the engine draws on entering
+    it, so from the draw step on it is the opponent's. The first player skips the draw
+    of the game's first turn, so until that turn ends the next draw is the second
+    player's."""
     active = g.active_player
     if active not in ("p1", "p2"):
-        return 0.0, 0.0, 0.0
-    n = len(g.library)
+        return None
     opp = "p2" if active == "p1" else "p1"
     first = g.first_player
     if g.turn_number <= 1 and first in ("p1", "p2"):
-        nxt = "p2" if first == "p1" else "p1"
-    else:
-        nxt = active if g.current_step in ("untap", "upkeep") else opp
+        return "p2" if first == "p1" else "p1"
+    return active if g.current_step in ("untap", "upkeep") else opp
+
+
+def deckout_clock(g, viewer: str) -> tuple:
+    """(library_parity, next_drawer_is_viewer, viewer_decks_first), each 0/1; zero in
+    the pregame."""
+    nxt = next_drawer(g)
+    if nxt is None:
+        return 0.0, 0.0, 0.0
+    n = len(g.library)
     loser = nxt if n % 2 == 0 else ("p2" if nxt == "p1" else "p1")
     return float(n % 2), float(nxt == viewer), float(loser == viewer)
 
@@ -624,9 +631,12 @@ def _library_tokens(g, viewer: str, opp: str, actor: bool, pk: _Packer) -> None:
     instead of a depth, and run tokens are ordered by name, never by true position.
     The critic gets the true top LIB_SLOTS with both seats' knowledge, so a committed
     scry / reorder / put-back changes its value (per-name counts alone look the same
-    for every order)."""
+    for every order). A token at a known depth says whose turn-draw reaches it if
+    nothing else moves the library: the draws alternate, and depth parity cannot be
+    read off depth / 80."""
     obj = g.objects
     n_lib = len(g.library)
+    nxt = next_drawer(g)
     entries = []          # (sort key, iid or None, lo, hi, in_run, know bits)
     if actor:
         span: dict = {}
@@ -674,6 +684,8 @@ def _library_tokens(g, viewer: str, opp: str, actor: bool, pk: _Packer) -> None:
             r[o + 2] = float(lo == 1)
             r[o + 3] = float(lo == 2)
             r[o + 5] = float(lo == n_lib - 1)
+            if nxt is not None:
+                r[o + (8 if (lo % 2 == 0) == (nxt == viewer) else 9)] = 1.0
         r[k:k + 4] = know
 
 

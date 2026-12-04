@@ -1124,7 +1124,7 @@ What a token carries that v3 rows did not:
 | Permanent vs until-end-of-turn text change | one "altered" bit | `txt_perm`, `txt_eot` |
 | What a card reads once this turn's changes expire | not encoded | `revert_tl`, `revert_ot` |
 | Phased out | not encoded | `phased` |
-| Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom; for a rearranged run, its extent and length) |
+| Known library card's depth | slot order only | `lib` (depth, top 1-3 one-hot, cards below, bottom, whose turn-draw reaches it; for a rearranged run, its extent and length) |
 | Who knows a library slot | the viewer's exact knowledge only | `lib_know` (each seat: exactly, or within a run) |
 | Which own hand card the opponent has seen | not encoded | `opp_knows` |
 | The spell being cast while its targets or cost are chosen | not encoded | `casting` on the spell (with `stk_mode`), `cast_tgt` on its chosen targets |
@@ -1213,7 +1213,8 @@ is reached exactly once and no build dead-ends.
 **Which decisions reach the policy** (`env/driver.py`, `env/aec_env.py`,
 `spaces/masking.py`):
 
-- **Stops** (`stops_mode="default"`): a seat gets priority in its own main phases,
+- **Stops** (`stops_mode="default"`): a seat gets priority in its own upkeep (a
+  tutor or a mill there decides what the draw step gives it), main phases,
   declare attackers and declare blockers, and in the opponent's upkeep, begin
   combat, declare attackers, declare blockers and end step, plus whenever an opposing
   object is on the stack.
@@ -1250,10 +1251,10 @@ width, is saved in each checkpoint and loaders refuse a mismatch.
 2. **[CLS]** projected from the globals, then LayerNorm.
 3. **Pre-LN transformer blocks** (`--tf-layers`, SDPA, QK-norm: queries and keys
    LayerNormed per head, so attention logits cannot grow without bound over a long
-   run). The attention mask is the key
-   padding mask plus a learned per-head, per-layer scalar on each of four relational
-   incidence matrices read off the link fields: stack object -> its target, target ->
-   stack object, blocker -> attacker, attacker -> blocker. [CLS] is always a valid
+   run). Padding keys are masked, and the attention logit of token i on token j gains
+   a learned per-head, per-layer scalar for each of four relations read off the link
+   fields: stack object -> its target, target -> stack object, blocker -> attacker,
+   attacker -> blocker. [CLS] is always a valid
    key, so an all-zero pad row still attends to something and never yields NaN.
 4. **Context**: per-zone masked mean and max pooling (max via `scatter_reduce` over
    zone ids, no (B, T, Z, d) broadcast), [CLS] and the globals through a residual MLP.
@@ -1343,7 +1344,7 @@ entries underflow to exactly zero probability and entropy stays clean.
   `--gns-every` iterations. `torch.compile` builds one graph per token width plus one
   each for a batch of 1 and a batch equal to the width, so a run has a handful of
   one-off 10-25 s pauses the first time each occurs. Collector workers are recycled
-  every 8192 chunks (about six hours); a fresh worker rebuilds the scenario pools,
+  every 16384 games (about six hours); a fresh worker rebuilds the scenario pools,
   about 20 s.
 - **Recalibration**: the actor LR, entropy schedule and clip values are NOT carried
   over from v3. Choice-only minibatches raise the per-step entropy and clip-fraction
@@ -1355,7 +1356,11 @@ entries underflow to exactly zero probability and entropy stays clean.
 Report rows drop the guesser, public-estimator, privileged/public calibration and
 KL-teacher fields. They add `grad_norm_actor`, `grad_norm_critic` and `lr_scale`;
 ticks add the same plus `clip_frac`. `approx_kl` is mean((r - 1) - log r) over the
-sampled actions, which is never negative. `deckout_frac` and `turns_per_game` cover
+sampled actions, which is never negative. Under `--pipeline-collect` both gauges
+start each update one update away from the behaviour policy, so they read well
+above the update's own step: at iteration 2000 of the calibration run the window
+means were kl 0.029 / clip 0.15, while the same weights updated on fresh on-policy
+games reached kl 0.013 / clip 0.08 by the fourth epoch. `deckout_frac` and `turns_per_game` cover
 full games only (scenario games start mid-game); `dec_per_game` averages recorded
 decisions over full games, where a mirror game records both seats and a pool game
 one. The checkpoint payload is `format: 2`:
@@ -1459,11 +1464,19 @@ Profiling the update on a captured batch found three costs that shape the code:
 - `name_vectors` is a one-hot through the name `Linear`, not a row gather. The
   gather's backward scatters B x 64 rows into the 20-row table with contended
   atomics: 37 ms per 1024-row minibatch, 18% of the update.
-- The relational attention bias is one batched GEMM, `(B, H, 4) @ (B, 4, L*L)`,
-  contiguous by construction. The fused SDPA kernels require the mask's last dim
-  at stride 1; an einsum to `bhij` leaves the head dim innermost, which silently
-  drops attention to the math kernel (4-5x slower), and summing four broadcast
-  `(B, H, L, L)` fp32 terms instead costs as much again in elementwise traffic.
+- The relational attention bias never takes its `(B, H, L, L)` form. Each relation
+  is a product of the link-id one-hots on its two ends (`stk_id` . `tgt_by`,
+  `blocks` . `atk_id`), so it is carried as 32 extra query / key dimensions
+  (the query side scaled per head by `rel`), values padded to the same width and
+  the output sliced back, with SDPA's `scale` pinned to the 32-wide head's. The
+  result equals the dense bias (`test_relational_bias_matches_the_dense_form`);
+  the dense tensor and its gradient were about a quarter of the update's GPU time
+  for a relation present on a tenth of the rows.
+- Pipelined collection submits one task per game, full games first. In chunks of
+  two games per worker an iteration waited for its slowest chunk while the other
+  workers idled. On 4.5-minute fresh-net runs of the launch regime (medians over
+  iterations 12 on): 2.49 s per iteration with a 1.91 s update before, 2.37 s /
+  1.85 s with per-game tasks, 2.17 s / 1.64 s with the factored bias as well.
 - Inductor's matmul shape padding guards on batch-size thresholds (129, 513);
   minibatch sizes vary every iteration and each crossing recompiled (~20 s), so
   `shape_padding` is off when compiling.

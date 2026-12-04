@@ -353,11 +353,28 @@ def test_slot_only_the_opponent_knows_is_a_face_down_library_token(g):
     (row,) = _lib_rows(v)
     assert row[E.F_UNK] == 1.0 and not row[:E.F_UNK].any()
     assert tuple(_field(row, "lib_know", 4)) == (0.0, 0.0, 1.0, 0.0)
-    assert _field(row, "lib", 8)[1] == 1.0                       # the top slot
+    assert _field(row, "lib", 10)[1] == 1.0                       # the top slot
     other = copy.deepcopy(g)                                     # a different card there
     other.library[0], other.library[5] = other.library[5], other.library[0]
     other.library[0].known_by["p2"], other.library[5].known_by["p2"] = True, False
     assert np.array_equal(v, E.encode_observation(other, "p1"))
+
+
+def test_library_token_says_whose_draw_reaches_it(g):
+    """Turn draws alternate, so a known card's depth parity decides who draws it; the
+    bit follows the seat and the step (the active player's own draw is still to come
+    in their upkeep)."""
+    for d in (0, 1, 4):
+        g.library[d].known_by["p1"] = g.library[d].known_by["p2"] = True
+    owner = lambda v: [tuple(_field(r, "lib", 10)[8:]) for r in _lib_rows(v)]   # noqa: E731
+    mine, theirs = (1.0, 0.0), (0.0, 1.0)
+    assert owner(E.encode_observation(g, "p1")) == [theirs, mine, theirs]    # p2 draws next
+    assert owner(E.encode_observation(g, "p2")) == [mine, theirs, mine]
+    assert owner(E.encode_critic(g)) == [theirs, mine] * 4               # the true top eight
+    g.current_step = "upkeep"
+    assert owner(E.encode_observation(g, "p1")) == [mine, theirs, mine]
+    g.active_player = None                                # pregame: no play order yet
+    assert owner(E.encode_observation(g, "p1")) == [(0.0, 0.0)] * 3
 
 
 def test_library_token_says_whether_the_opponent_knows_it_too(g):

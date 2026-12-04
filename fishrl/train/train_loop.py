@@ -909,11 +909,12 @@ def train(cfg: Config, models: Models | None = None, log=print,
                         # for workers, not the games' wall-clock.
                         if pipe_pending is None:
                             specs, metas = _pspecs(done)
-                            pipe_pending = (specs, metas, pcol.submit(m, specs, done))
+                            pipe_pending = (specs, metas, pcol.submit(m, specs, done, per_game=True))
                         specs, metas, futs = pipe_pending
                         bufs = pcol.gather(futs, len(specs))
                         nspecs, nmetas = _pspecs(done + 1)
-                        pipe_pending = (nspecs, nmetas, pcol.submit(m, nspecs, done + 1))
+                        pipe_pending = (nspecs, nmetas,
+                                        pcol.submit(m, nspecs, done + 1, per_game=True))
                     else:
                         specs, metas = _pspecs(done)
                         bufs = pcol.collect(m, specs, done)   # strictly on-policy

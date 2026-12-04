@@ -147,7 +147,8 @@ class Config:
                                  "arrange_the_top": 1.0})
     # scenarios_in_pool only: a flat multiplier on every scenario member's PFSP
     # sampling weight (composes with the per-scenario scenario_weights prior).
-    # Scenario episodes are far shorter than full games (~1/4 the decisions), so
+    # Scripted scenario episodes are far shorter than full games (~1/4 the decisions;
+    # one that rolls self-play runs to the natural result at full length), so
     # boosting their PLAY-COUNT share costs sub-proportional wall-clock — and the
     # pool_frac cap still bounds the whole pool slice, mirror self-play keeps the
     # rest. 1.0 restores the old behaviour.

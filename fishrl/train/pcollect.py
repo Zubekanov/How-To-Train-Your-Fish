@@ -540,17 +540,16 @@ class ParallelCollector:
         self._dec = ThreadPoolExecutor(max_workers=12, thread_name_prefix="pcollect-decode")
 
     def _new_executor(self) -> ProcessPoolExecutor:
-        # Recycle each worker after this many chunks: a backstop against a slow leak
+        # Recycle each worker after this many tasks: a backstop against a slow leak
         # in a worker (the one known leak, torch tensor unpickling of the weights, is
         # fixed at the source by the numpy transport format; see inference.np_state).
-        # All workers reach the cap together (round-robin, one chunk each) and a fresh
-        # worker rebuilds every scenario pool (~20 s), so the cap is set where that
-        # pause is rare: about once in six hours at one chunk per worker per iteration.
+        # A fresh worker rebuilds every scenario pool (~20 s), so the cap is set where
+        # that is rare: about once in six hours at two games per worker per iteration.
         self._gen += 1
         try:
             return ProcessPoolExecutor(max_workers=self.workers,
                                        initializer=_winit, initargs=(self._lite,),
-                                       max_tasks_per_child=8192)
+                                       max_tasks_per_child=16384)
         except TypeError:                              # python < 3.11: no recycling
             return ProcessPoolExecutor(max_workers=self.workers,
                                        initializer=_winit, initargs=(self._lite,))
@@ -586,8 +585,10 @@ class ParallelCollector:
     def submit(self, m, specs: list, it: int, per_game: bool = False) -> list:
         """Ship the CURRENT weights of `m` and start the specs' games on the pool;
         returns [(future, chunk, seed), ...] work items (gather needs the args to
-        resubmit a failed chunk). Round-robin chunking; one weights shipment per
-        chunk. Split from `gather` so a pipelined trainer can overlap the games
+        resubmit a failed chunk). Round-robin chunking, or with `per_game` one task
+        per game, full games ahead of the shorter scenario starts: a set is then as
+        slow as its longest game and no worker idles behind a neighbour's chunk. One
+        weights shipment per set. Split from `gather` so a pipelined trainer can overlap the games
         with the GPU update -- the weights are snapshotted HERE, so what the games
         are played with is fixed at submit time regardless of later updates to `m`."""
         for i, s in enumerate(specs):
@@ -603,7 +604,10 @@ class ParallelCollector:
         items = []
         chunks = ([[s] for s in specs] if per_game else
                   [specs[w::self.workers] for w in range(self.workers)])
-        for w, chunk in enumerate(chunks):
+        order = (sorted(range(len(chunks)), key=lambda w: chunks[w][0]["kind"] == "scenario")
+                 if per_game else range(len(chunks)))
+        for w in order:
+            chunk = chunks[w]
             if chunk:
                 seed = (it * 1009 + w) % (2**31)
                 items.append((self._submit(ring_ref, chunk, seed), chunk, seed))

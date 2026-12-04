@@ -17,7 +17,7 @@ tokens, a globals block and, for the actor, a slot-to-token index map.
 
 Tokens are front-packed, so every row's padding is a tail. ``width`` (optional)
 runs only the first `width` token slots: exact as long as no row has more occupied
-tokens than that (see token_lengths / bucket_width), and the PPO update uses it to
+tokens than that (see token_lengths), and the PPO update uses it to
 skip most of the padding. Shapes are otherwise static (no data-dependent
 compaction), so the forward is CUDA-graph and torch.compile friendly.
 """
@@ -46,14 +46,6 @@ def token_lengths(x: torch.Tensor) -> torch.Tensor:
     occ = (rows[..., _OCC[0]] + rows[..., _OCC[1]]) > 0
     pos = torch.arange(1, E.T_CARD + 1, device=x.device)
     return (occ * pos).amax(1)
-
-
-def bucket_width(n: int, buckets: tuple) -> int:
-    """The smallest bucket width >= n (T_CARD past the last bucket)."""
-    for w in buckets:
-        if n <= w:
-            return int(w)
-    return E.T_CARD
 
 
 class CardEncoder(nn.Module):
@@ -94,11 +86,21 @@ class Block(nn.Module):
         self.ln2 = nn.LayerNorm(d)
         self.ffn = nn.Sequential(nn.Linear(d, ffn_mult * d), nn.GELU(), nn.Linear(ffn_mult * d, d))
 
-    def forward(self, x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, qx: torch.Tensor,
+                kx: torch.Tensor) -> torch.Tensor:
+        """`mask` (B, 1, 1, L) is the additive key-padding mask. `qx` (B, H, L, R) and
+        `kx` (B, 1, L, R) carry the relational bias as extra query / key dimensions:
+        the logit of i attending to j is scale * q_i.k_j + qx_i.kx_j."""
         B, L, d = x.shape
-        q, k, v = self.qkv(self.ln1(x)).view(B, L, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+        e = d // self.h
+        q, k, v = self.qkv(self.ln1(x)).view(B, L, 3, self.h, e).permute(2, 0, 3, 1, 4)
         q, k = self.q_ln(q), self.k_ln(k)
-        a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+        scale = e ** -0.5
+        q = torch.cat([q, qx.to(q.dtype) / scale], -1)
+        k = torch.cat([k, kx.to(k.dtype).expand(-1, self.h, -1, -1)], -1)
+        v = Fn.pad(v, (0, qx.shape[-1]))       # SDPA's fused kernels want one head width
+        a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=mask.to(q.dtype),
+                                            scale=scale)[..., :e]
         x = x + self.proj(a.transpose(1, 2).reshape(B, L, d))
         return x + self.ffn(self.ln2(x))
 
@@ -158,16 +160,12 @@ class Backbone(nn.Module):
         cls = self.cls(glob).unsqueeze(1)
         if self.blocks:
             seq = torch.cat([cls, h], dim=1)                                    # (B, T+1, d)
-            bias = self._bias(rows, occ)
-            L = seq.shape[1]
+            mask, src, kx = self._relations(rows, occ)
             for li, blk in enumerate(self.blocks):
-                # (B, H, 4) @ (B, 4, L*L) -> (B, H, L, L): one batched GEMM, contiguous
-                # by construction (the fused SDPA kernels need the mask's last dim at
-                # stride 1; an einsum to "bhij" leaves h innermost and falls back to
-                # the math kernel), and bf16 under autocast
-                w = self.rel[li].t().unsqueeze(0).expand(B, -1, -1)            # (B, H, 4)
-                full = torch.bmm(w, bias["rel"]).view(B, -1, L, L)
-                seq = blk(seq, full + bias["mask"].to(full.dtype))
+                # per-head weight of each relation on its source side: (B, H, L, R)
+                qx = torch.cat([part.unsqueeze(1) * self.rel[li, r].view(1, -1, 1, 1)
+                                for r, part in enumerate(src)], -1)
+                seq = blk(seq, mask, qx, kx)
             seq = self.final_ln(seq)
             cls, h = seq[:, :1], seq[:, 1:] * occ.unsqueeze(-1)
         zone = rows[..., _ZONE] * occ.unsqueeze(-1)                             # (B, T, Z)
@@ -185,15 +183,21 @@ class Backbone(nn.Module):
         pooled = torch.cat([zmean.reshape(B, -1), zmax.reshape(B, -1), cls.squeeze(1), glob], -1)
         return h, self.ctx(pooled), occ
 
-    def _bias(self, rows: torch.Tensor, occ: torch.Tensor) -> dict:
-        """Key-padding mask (B, 1, L, L) and the relational incidence (B, 4, L*L)."""
+    def _relations(self, rows: torch.Tensor, occ: torch.Tensor):
+        """Key-padding mask (B, 1, 1, L), and the four relations in factored form.
+
+        Each incidence matrix is a product of link-id one-hots the encoder writes on
+        both ends ("stack object i targets j" = stk_id_i . tgt_by_j, "i blocks j" =
+        blocks_i . atk_id_j), so the bias never needs its (L, L) form: relation r adds
+        rel[layer, r, head] * src_r[i] . dst_r[j] to the logit, which is a dot product
+        over extra query / key dimensions. Returns (mask, the four src factors each
+        (B, L, R_r), their dst factors concatenated (B, 1, L, R))."""
         B, T = occ.shape
         L = T + 1
         key_ok = torch.cat([occ.new_ones(B, 1), occ], 1)                        # [CLS] valid
-        mask = torch.zeros(B, 1, L, L, device=rows.device, dtype=rows.dtype)
+        mask = torch.zeros(B, 1, 1, L, device=rows.device, dtype=rows.dtype)
         mask = mask.masked_fill(key_ok.view(B, 1, 1, L) == 0, float("-inf"))
-        st = torch.einsum("bik,bjk->bij", rows[..., _STK_ID], rows[..., _TGT_BY])  # i targets j
-        cb = torch.einsum("bik,bjk->bij", rows[..., _BLOCKS], rows[..., _ATK_ID])  # i blocks j
-        rel = torch.stack([st, st.transpose(1, 2), cb, cb.transpose(1, 2)], 1)   # (B, 4, T, T)
-        rel = Fn.pad(rel, (1, 0, 1, 0))                                          # [CLS] row/col
-        return {"mask": mask, "rel": rel.reshape(B, self.N_REL, L * L)}
+        stk, tgt, blk, atk = (Fn.pad(rows[..., sl], (0, 0, 1, 0))                # [CLS] row
+                              for sl in (_STK_ID, _TGT_BY, _BLOCKS, _ATK_ID))
+        # stack->target, target->stack, blocker->attacker, attacker->blocker
+        return mask, (stk, tgt, blk, atk), torch.cat([tgt, stk, atk, blk], -1).unsqueeze(1)

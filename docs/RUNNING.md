@@ -288,7 +288,7 @@ deploy/             systemd units + launchers for the offline service (see deplo
   opponent-hand / unknown-library / opponent-decision leakage), guarded by
   `tests/test_obs_aliasing.py`.
 - **Reward**: sparse terminal ±1 (zero-sum). `stops_mode="default"` gives priority at
-  a seat's own mains and combat and at the opponent's upkeep, combat and end step;
+  a seat's own upkeep, mains and combat and at the opponent's upkeep, combat and end step;
   `"full"` gives it at every step. Either way the env passes a grant where PASS is
   the only legal action.
 

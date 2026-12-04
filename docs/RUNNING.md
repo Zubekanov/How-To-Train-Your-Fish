@@ -166,15 +166,21 @@ deploy/fishrl-pc.sh --max-hours 12   # extra trainer flags pass through
 It starts the `fishrl.serve` dashboard (with the "End training session" button) and the
 15-minute win-rate panel on the E-cores, then trains in the terminal with 16 P-core collector
 workers, the GPU inference server and `--compile`. Ctrl-C checkpoints and keeps the dashboard
-up until Enter; the dashboard button closes everything. A trainer that dies any other way is
-resumed from `latest.pt` after 30 s, each restart is appended to `<ckpt-dir>/restarts.log`,
-and three deaths in a row within five minutes of starting end the session, as does the
-trainer's exit code 3 (too many games raised in the workers). `FISHRL_PY` and
+up until Enter; the dashboard button closes everything. Closing the terminal also checkpoints
+and ends the session, so a run meant to last is started inside tmux
+(`tmux new -s fish deploy/fishrl-pc.sh`). The trainer's output is appended to
+`<ckpt-dir>/train.log`. A trainer that dies any other way is resumed from `latest.pt` after
+30 s, each restart is appended to `<ckpt-dir>/restarts.log`, and three deaths in a row that
+saved nothing new end the session. The trainer's own exit codes: 3 (too many games raised in
+the workers) and 4 (`--gpu` given and CUDA not available, which is what a graphics driver
+updated under a running system looks like until the next reboot) are not resumed; 5 (no
+iteration finished in 30 minutes, so the process ended itself) is. The launcher does not
+start on a directory whose trainer is running. `FISHRL_PY` and
 `FISHRL_CKPT` override the interpreter (`~/.venv/bin/python`) and the lineage dir.
 
 A `Restart=always` systemd **system** service (`/etc/systemd/system/fishrl-selfplay.service`,
 running as the user via `User=`) drives this offline and auto-resumes on crash/reboot
-(not after the trainer's exit code 3).
+(not after the trainer's exit codes 3 and 4).
 The unit files and launcher scripts are committed under [`deploy/`](../deploy/) (see its
 README for install paths and the stale `--user` unit to ignore). Windows is also
 supported — see [`deploy/WINDOWS.md`](../deploy/WINDOWS.md) for setup, `--reserve-cores`,
@@ -207,10 +213,10 @@ journalctl -u fishrl-eval.service -f
 **Best checkpoint.** Each panel also rolls `<ckpt-dir>/best.pt` (a full, resume-able snapshot; the
 winning panel is recorded in `best.json`). A panel's score is its lowest win-rate over the scripted
 anchors, counted on the games the panel played itself. Each panel also has the stored best play as
-many games again on seeds of their own and pools the results in `best.json` (`remeasured`); the new
-checkpoint replaces
-the stored best when its score is higher than the pooled one by more than two standard errors of
-the difference. It is saved from the in-memory payload that was just evaluated, so it always
+many games again on seeds of their own and scores that replay the same way; the mean of the replay
+scores is the bar (`best_score` in `best.json`, with the scores in `replay_scores`), and the new
+checkpoint replaces the stored best when its score is higher than the bar by more than two standard
+errors of the difference. It is saved from the in-memory payload that was just evaluated, so it always
 matches the reported rate even though the trainer overwrites `latest.pt` mid-eval. Pass
 `--no-best` to skip it.
 

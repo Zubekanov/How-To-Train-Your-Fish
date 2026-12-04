@@ -75,6 +75,20 @@ def _apply_affinity(lps: list) -> None:
               flush=True)
 
 
+def die_with_parent() -> None:
+    """In a multiprocessing child: exit the moment the parent does, however it exits.
+    A gracefully stopped trainer shuts its pool down, but a hard-killed one leaves the
+    workers orphaned -- observed as 16 stray torch processes after two killed runs."""
+    import multiprocessing
+    import threading
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        def _watch():
+            parent.join()
+            os._exit(0)
+        threading.Thread(target=_watch, daemon=True).start()
+
+
 def _winit(lite: dict) -> None:
     """Once per worker: skeleton nets to load state into (learner + one opponent
     slot) and the fixed collection settings. Torch pinned to 1 thread.
@@ -83,25 +97,18 @@ def _winit(lite: dict) -> None:
     workers -- built lazily instead, each worker stalls ~4s the first time it is
     handed each scenario type, which shows up as unpredictable mid-training
     iteration spikes (measured: recurring 4-5s collect outliers)."""
-    import multiprocessing
-    import os
-    import threading
+    import signal
 
     import torch
 
     from fishrl.models.policy import MaskedActor
 
-    # Die with the parent. A gracefully-stopped trainer shuts the pool down, but
-    # a hard-killed one (TerminateProcess) leaves the workers orphaned -- observed
-    # as 16 stray torch processes after two killed runs. parent.join() returns the
-    # moment the parent exits, however it exits.
-    parent = multiprocessing.parent_process()
-    if parent is not None:
-        def _die_with_parent():
-            parent.join()
-            os._exit(0)
-        threading.Thread(target=_die_with_parent, daemon=True).start()
-
+    die_with_parent()
+    # Ctrl-C and a terminal's hangup reach every process of its foreground group;
+    # the games in flight finish and the trainer stops at the iteration boundary
+    for sig in (signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, signal.SIG_IGN)
     torch.set_num_threads(1)
     _apply_affinity(lite.get("affinity") or [])
     from fishrl.train.scenarios import set_scenario_selfplay
@@ -110,6 +117,8 @@ def _winit(lite: dict) -> None:
     _G["pool_names"] = list(lite.get("pool_names") or [])
     _G["pool_bytes"] = int(lite.get("pool_bytes", 0))
     _G["pool_free"] = lite.get("pool_free")            # mp.Queue of free block ids
+    lease = lite.get("pool_lease")                     # who holds each block (see _pool_block)
+    _G["pool_lease"] = None if lease is None else np.frombuffer(lease, dtype=np.int32)
     _G["pool_open"] = {}                               # id -> SharedMemory (attached lazily)
     def net():
         return MaskedActor(d=lite["d_model"], layers=lite["tf_layers"],
@@ -122,7 +131,7 @@ def _winit(lite: dict) -> None:
         # worker runs local -- never fatal.
         try:
             from fishrl.train.inference import ServedActor, _Client
-            cl = _Client(lite["serve_shm"], lite["serve_nslots"])
+            cl = _Client(lite["serve_shm"], lite["serve_nslots"], lite["serve_lock"])
             _G.update(served_actor=ServedActor(cl))
         except Exception as e:                            # noqa: BLE001 -- degrade, don't die
             print(f"[infer] worker slot claim failed ({e!r}); running local", flush=True)
@@ -285,6 +294,9 @@ def _pool_block(total: int):
         bid = q.get(timeout=2.0)
     except Exception:                                  # noqa: BLE001 -- Empty: pool exhausted
         return None
+    # the borrower's pid until the trainer has the block (-1) and returns it (0): a
+    # block still under the pid of a worker that died never reached the trainer
+    _G["pool_lease"][bid] = os.getpid()
     shm = _G["pool_open"].get(bid)
     if shm is None:
         from multiprocessing import shared_memory
@@ -339,9 +351,10 @@ def _shm_pack(items: list) -> bytes:
     return pickle.dumps({"shm": name, "items": items}, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def _decode(blob: bytes, pool: list | None = None) -> list:
+def _decode(blob: bytes, pool: list | None = None, lease=None) -> list:
     """Result blob -> [(idx, RolloutBuffer | timing dict)]. Both the zlib path and
-    the shm memcpy path release the GIL, so gather/take run this in a thread pool."""
+    the shm memcpy path release the GIL, so gather/take run this in a thread pool.
+    A pooled block the blob arrived in is marked as the trainer's in `lease`."""
     if blob[:1] == b"x":                          # zlib header: pickled-arrays transport
         items = pickle.loads(zlib.decompress(blob))
     else:
@@ -350,6 +363,8 @@ def _decode(blob: bytes, pool: list | None = None) -> list:
         items = msg["items"]
         if msg.get("pool") is not None and pool is not None:
             bid = int(msg["pool"])
+            if lease is not None:
+                lease[bid] = -1
             buf = pool[bid].buf
             for _idx, d in items:
                 if not isinstance(d, dict):
@@ -493,7 +508,8 @@ class ParallelCollector:
             from fishrl.train.inference import InferenceServer
             self._server = InferenceServer(lite | {"device": cfg.device}, workers)
             lite = lite | {"serve_shm": self._server.shm.name,
-                           "serve_nslots": self._server.nslots}
+                           "serve_nslots": self._server.nslots,
+                           "serve_lock": self._server.claim_lock}
             print(f"[infer] batched inference server on {cfg.device} "
                   f"({self._server.nslots} slots)", flush=True)
         self._lite = lite                              # kept so a poisoned pool can be rebuilt
@@ -513,19 +529,23 @@ class ParallelCollector:
         # free-list queue, returned by recycle() once the batch tensors exist.
         self._pool: list = []
         self._pool_free = None
+        self._lease = None             # per block: 0 free, a worker's pid, -1 the trainer
+        self._blocks_adrift = False    # a killed pool may have taken blocks with it
         n_blocks = int(cfg.shm_pool_blocks or 0)
         if _SHM_TRANSPORT and n_blocks > 0:
             import multiprocessing
             from multiprocessing import shared_memory
             ctx = multiprocessing.get_context("spawn")
             self._pool_free = ctx.Queue()
+            lease = ctx.RawArray("i", n_blocks)
+            self._lease = np.frombuffer(lease, dtype=np.int32)
             block_bytes = int(cfg.shm_block_mb) << 20
             for i in range(n_blocks):
                 self._pool.append(shared_memory.SharedMemory(
                     name=f"fishrl_{os.getpid()}_pool_{i}", create=True, size=block_bytes))
                 self._pool_free.put(i)
             lite = lite | {"pool_names": [b.name for b in self._pool], "pool_bytes": block_bytes,
-                           "pool_free": self._pool_free}
+                           "pool_free": self._pool_free, "pool_lease": lease}
             self._lite = lite
             print(f"[pcollect] shm result pool: {n_blocks} x {block_bytes >> 20} MB "
                   f"(pages allocated on first use)", flush=True)
@@ -556,22 +576,51 @@ class ParallelCollector:
     RENEW_SETS = 8192
 
     def _new_executor(self) -> ProcessPoolExecutor:
-        # no max_tasks_per_child: on CPython 3.12 a worker that retires is replaced
+        # Spawned, never forked: the trainer has dozens of threads (CUDA, decode,
+        # buffer copies) whose locks a forked child would inherit mid-held, and a
+        # spawned worker reads the thread-count environment pinned above at import.
+        # No max_tasks_per_child: on CPython 3.12 a worker that retires is replaced
         # only if no other worker is idle at that moment, so the pool shrinks and can
-        # be left with queued tasks and no worker at all
+        # be left with queued tasks and no worker at all.
+        import multiprocessing
         self._gen += 1
         self._sets = 0
         return ProcessPoolExecutor(max_workers=self.workers,
+                                   mp_context=multiprocessing.get_context("spawn"),
                                    initializer=_winit, initargs=(self._lite,))
 
-    def renew_workers_if_due(self) -> bool:
-        """Replace the worker processes once RENEW_SETS sets have been gathered. Call
-        with nothing in flight (between a gather and the next submit)."""
+    def between_sets(self) -> bool:
+        """Housekeeping for the moment nothing is in flight (between a gather and the
+        next submit): blocks lost with a killed pool go back on the free list, and the
+        worker processes are replaced once RENEW_SETS sets have been gathered. True if
+        they were."""
+        self._return_lost_blocks()
         if self._sets < self.RENEW_SETS:
             return False
         self._ex.shutdown(wait=True)
+        self._free_inference_slots()
         self._ex = self._new_executor()
         return True
+
+    def _free_inference_slots(self) -> None:
+        """With no worker alive: every slot free and a claim lock nobody holds."""
+        if self._server is not None:
+            self._server.reset_claims()
+            self._lite = self._lite | {"serve_lock": self._server.claim_lock}
+
+    def _return_lost_blocks(self) -> None:
+        """Pooled blocks a killed worker had borrowed and never delivered go back on
+        the free list. Only with nothing in flight: every block that did arrive has
+        been decoded by then and is marked as the trainer's."""
+        if not self._blocks_adrift or self._lease is None:
+            return
+        from fishrl.train.inference import _pid_alive
+        held = [int(b) for b in np.flatnonzero(self._lease > 0)]
+        for bid in held:
+            if not _pid_alive(int(self._lease[bid])):
+                self._lease[bid] = 0
+                self._pool_free.put(bid)
+        self._blocks_adrift = bool((self._lease > 0).any())
 
     def _await(self, fut, deadline: float):
         """The task's result, or CollectorHung if it is not done by `deadline`."""
@@ -598,11 +647,27 @@ class ParallelCollector:
 
     def _rebuild(self) -> None:
         """Replace a pool a dead worker has poisoned (every later submit or result
-        on it raises BrokenProcessPool)."""
+        on it raises BrokenProcessPool). Its surviving workers are killed first, so
+        nothing of the old pool can still be holding an inference slot."""
+        from multiprocessing.connection import wait as _mpwait
+        procs = list((getattr(self._ex, "_processes", None) or {}).values())
         try:
             self._ex.shutdown(wait=False, cancel_futures=True)
         except Exception:                              # noqa: BLE001 -- a dead pool may refuse
             pass
+        for proc in procs:
+            try:
+                proc.kill()
+            except Exception:                          # noqa: BLE001
+                pass
+        # by sentinel, not join(): the pool's own thread reaps the same processes
+        alive, deadline = [p.sentinel for p in procs], time.monotonic() + 10.0
+        while alive and time.monotonic() < deadline:
+            gone = _mpwait(alive, timeout=max(0.0, deadline - time.monotonic()))
+            alive = [s for s in alive if s not in gone]
+        if not alive:
+            self._free_inference_slots()
+        self._blocks_adrift = self._lease is not None
         self._ex = self._new_executor()
 
     def _submit(self, ref, chunk: list, seed: int):
@@ -698,7 +763,7 @@ class ParallelCollector:
         self._sets += 1
         for k, blob in self._retry_chunks(failed):
             blobs[k] = blob
-        for decoded in self._dec.map(lambda b: _decode(b, self._pool), blobs):
+        for decoded in self._dec.map(lambda b: _decode(b, self._pool, self._lease), blobs):
             for idx, buf in decoded:
                 if idx < 0:
                     self._note_pseudo(idx, buf); continue
@@ -747,7 +812,7 @@ class ParallelCollector:
                     blob = fut.result()
                 except Exception as e:                 # noqa: BLE001 -- retry ANY failure
                     blob = self._retry_chunks([(i, fut, chunk, seed, e)])[0][1]
-                decoding.append((i, self._dec.submit(_decode, blob, self._pool)))
+                decoding.append((i, self._dec.submit(_decode, blob, self._pool, self._lease)))
         for i, df in decoding:
             for idx, buf in df.result():
                 if idx < 0:
@@ -828,7 +893,7 @@ class ParallelCollector:
     def collect(self, m, specs: list, it: int) -> list:
         """Synchronous submit+gather: play every spec with the CURRENT weights of
         `m` (strictly on-policy, exactly like the serial path)."""
-        self.renew_workers_if_due()
+        self.between_sets()
         return self.gather(self.submit(m, specs, it), len(specs))
 
     def recycle(self, block_ids) -> None:
@@ -836,6 +901,7 @@ class ParallelCollector:
         if self._pool_free is None:
             return
         for bid in block_ids:
+            self._lease[int(bid)] = 0
             self._pool_free.put(int(bid))
 
     def close(self) -> None:

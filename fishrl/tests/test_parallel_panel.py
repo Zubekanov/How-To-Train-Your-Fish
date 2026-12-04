@@ -149,6 +149,28 @@ def test_the_stored_best_is_judged_on_its_replays(tmp_path):
     assert torch.load(bpt, weights_only=False)["tag"] == "c"
 
 
+def test_the_bar_is_the_mean_of_the_replays_own_scores(tmp_path):
+    # The stored best wins 0.40 against one anchor and 0.20 against the other in one
+    # replay, and the reverse in the next. Each replay scores 0.20 as a panel would;
+    # the pooled rates (0.30 each) are a figure no single panel is measured by.
+    d = str(tmp_path)
+    bjson = os.path.join(d, BEST_META)
+    turn = iter([(80, 40), (40, 80)])
+
+    def replay(path, counts, shift):
+        a, b = next(turn)
+        return {"it": 7, "fresh": {"heuristic": [a, 200], "heuristic13": [b, 200]}}
+
+    row = lambda wins: {**_row(heuristic=160, heuristic13=wins), "it": 7}   # noqa: E731
+    assert _maybe_save_best(d, {"tag": "a"}, row(60), replay) is True
+    assert _maybe_save_best(d, {"tag": "b"}, row(44), replay) is False
+    assert _maybe_save_best(d, {"tag": "c"}, row(50), replay) is False
+    meta = json.load(open(bjson))
+    assert meta["best_score"] == 0.20 and meta["best_n"] == 400
+    assert meta["replay_scores"] == [[0.20, 200], [0.20, 200]]
+    assert meta["remeasured"] == {"heuristic": [120, 400], "heuristic13": [120, 400]}
+
+
 def test_a_best_that_cannot_be_replayed_is_replaced(tmp_path):
     # best.pt gone or unplayable: nothing to hold the new panel against.
     import torch

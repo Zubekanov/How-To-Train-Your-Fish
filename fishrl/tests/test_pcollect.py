@@ -307,14 +307,69 @@ def test_workers_are_replaced_between_sets_and_keep_their_number(monkeypatch):
         specs = [{"kind": "self", "seed": 7}, {"kind": "self", "seed": 8}]
         pc.gather(pc.submit(m, specs, it=1), 2)
         first = pc._ex
-        assert pc.renew_workers_if_due() is False            # one set so far
+        assert pc.between_sets() is False            # one set so far
         pc.gather(pc.submit(m, specs, it=2), 2)
         old = set(first._processes)
-        assert pc.renew_workers_if_due() is True and pc._ex is not first
+        assert pc.between_sets() is True and pc._ex is not first
         bufs = pc.gather(pc.submit(m, specs, it=3), 2)
         assert all(b.steps for b in bufs)
         assert len(pc._ex._processes) == 2 and not old & set(pc._ex._processes)
-        assert pc.renew_workers_if_due() is False            # the count starts over
+        assert pc.between_sets() is False            # the count starts over
+    finally:
+        pc.close()
+
+
+def _made_in_parent():
+    from fishrl.train import pcollect
+    return pcollect._G.get("made_in_parent", False)
+
+
+def test_workers_are_spawned(monkeypatch):
+    """A forked worker would carry the trainer's memory and its threads' locks, and
+    miss the thread-count environment the collector pins for it."""
+    from fishrl.train import pcollect
+    cfg, m, pc = _collector(monkeypatch)
+    monkeypatch.setitem(pcollect._G, "made_in_parent", True)
+    try:
+        assert pc._ex.submit(_made_in_parent).result(120) is False
+        assert pc.between_sets() is False
+    finally:
+        pc.close()
+
+
+@pytest.mark.skipif(not __import__("os").name == "posix", reason="POSIX shared memory only")
+def test_a_block_that_died_with_its_worker_returns_to_the_pool(monkeypatch):
+    """A worker killed after borrowing a block and before delivering it: the block is
+    back on the free list at the next moment nothing is in flight, and blocks the
+    trainer holds are left alone."""
+    import time
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0,
+                 shm_pool_blocks=3, shm_block_mb=16)
+    m = build_models(cfg)
+    pc = ParallelCollector(cfg, 2)
+    try:
+        specs = [{"kind": "self", "seed": 50 + i} for i in range(2)]
+        bufs = pc.gather(pc.submit(m, specs, it=1, per_game=True), 2)
+        mine = sorted(c["_blk"] for b in bufs for c in b.cols if "_blk" in c)
+        assert len(mine) == 2 and [int(pc._lease[b]) for b in mine] == [-1, -1]
+        victim = next(iter(pc._ex._processes.values()))
+        lost = pc._pool_free.get(timeout=5)             # the third block, as the worker
+        pc._lease[lost] = victim.pid                    # borrows it in _pool_block
+        victim.kill()
+        victim.join(10)
+        pc.between_sets()                               # the pool has not been replaced yet
+        assert int(pc._lease[lost]) == victim.pid
+        pc._rebuild()
+        pc.between_sets()
+        assert int(pc._lease[lost]) == 0 and pc._pool_free.get(timeout=5) == lost
+        assert [int(pc._lease[b]) for b in mine] == [-1, -1]
+        pc._pool_free.put(lost)
+        for b in bufs:
+            pc.recycle(b.release())
+        assert not pc._lease.any()
+        bufs = pc.gather(pc.submit(m, specs + [{"kind": "self", "seed": 60}], it=2, per_game=True), 3)
+        assert sorted(c["_blk"] for b in bufs for c in b.cols if "_blk" in c) == [0, 1, 2]
     finally:
         pc.close()
 

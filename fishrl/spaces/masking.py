@@ -68,7 +68,7 @@ def _is_land_tl(tl) -> bool:
     return v
 
 # ── choose_text_change action-space treatment ────────────────────────────────────
-# "full"   -- the 25-way from->to block (minus the no-op diagonal).
+# "full"   -- every from->to pair the spell allows (minus the no-op diagonal).
 # "guided" -- one action per distinguishable outcome: for each type actually written
 #             on what the spell changes, every replacement type that means something
 #             on the table (Island, and any type written on a permanent or a spell)
@@ -188,17 +188,17 @@ def _single_pick_mask(items, m, *, allow_none: bool, keys=None) -> None:
 
 
 def _full_text_change_mask(ctx: dict, m) -> None:
-    """The legacy mask: every from!=to pair the engine will accept."""
+    """Every from!=to pair the engine will accept."""
     from_types = ctx.get("from_types") or list(A.BASICS)
     to_types = ctx.get("to_types") or list(A.BASICS)
-    for li in range(len(A.BASICS) * len(A.BASICS)):
+    for li in range(len(A.LAND_TYPES) * len(A.BASICS)):
         frm, to = A.text_change_pair(li)
         if frm != to and frm in from_types and to in to_types:
             m[A.aid("TEXT_CHANGE", li)] = 1
 
 
 def _pair(frm: str, to: str) -> int:
-    return A.aid("TEXT_CHANGE", A.BASICS.index(frm) * len(A.BASICS) + A.BASICS.index(to))
+    return A.aid("TEXT_CHANGE", A.LAND_TYPES.index(frm) * len(A.BASICS) + A.BASICS.index(to))
 
 
 def _guided_text_change(g, ctx: dict):
@@ -219,7 +219,7 @@ def _guided_text_change(g, ctx: dict):
                    if _is_land_tl(obj[iid].type_line)]
     else:
         changed = [obj[iid] for iid in ctx.get("change_targets", []) if iid in obj]
-    from_types = [b for b in A.BASICS if b in (ctx.get("from_types") or A.BASICS)]
+    from_types = [b for b in A.LAND_TYPES if b in (ctx.get("from_types") or A.BASICS)]
     to_types = [b for b in A.BASICS if b in (ctx.get("to_types") or A.BASICS)]
     written = [b for b in from_types if any(change_relevant(o, b) for o in changed)]
 

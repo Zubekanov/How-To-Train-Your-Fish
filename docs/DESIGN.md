@@ -114,7 +114,7 @@ library cards. This is what makes the privileged critic (below) sound rather tha
 
 ### 1.2 Masked action space
 
-A single flat `Discrete(284)` head (`fishrl/spaces/action_space.py`), with a legality mask
+A single flat `Discrete(289)` head (`fishrl/spaces/action_space.py`), with a legality mask
 supplied per decision. Illegal logits are set to `-1e9` before log-softmax
 (`models/policy.py:25-29`), so illegal actions receive zero probability and contribute no gradient.
 
@@ -880,12 +880,18 @@ only): a panel's score is its *lowest* fresh anchor win-rate — the wr vs its h
 opponent, in practice the newest testbench heuristic. The stored best is scored the same way
 on games it did not win its place with: every panel has `best.pt` play as many anchor games
 again, on a seed band of their own per replay (a panel's seeds are fixed, so its own games
-would only reproduce the winning score), and pools the result per anchor in `best.json`
-(`remeasured`, `replays`). `best_score` is the maximin of that pool and `best_n` its game
-count, so the bar is the stored checkpoint's measured strength, which sharpens with every
-panel, and not the highest of many ~100-game panels. best.pt rolls when a panel's score
-beats `best_score` by more than two standard errors of the difference between the two
-rates. The replay doubles a panel's anchor games. A `best.pt` that is not the checkpoint
+would only reproduce the winning score). Each replay is scored as a panel is, by its lowest
+anchor rate, and `best_score` is the mean of those scores (`replay_scores` in `best.json`,
+with the pooled per-anchor counts in `remeasured` and the number of replays in `replays`);
+`best_n` is the games behind it. The minimum of several noisy rates reads below the true
+weakest rate, by more the fewer games each rate has, so both sides of the comparison take
+their minimum over rates of one panel's size: the minimum of the pooled rates would sit
+higher than any single panel is expected to score, and a challenger that is really better
+by six points would be promoted about one time in a hundred. The bar is the stored
+checkpoint's measured strength, which sharpens with every panel, and not the highest of
+many ~100-game panels. best.pt rolls when a panel's score beats `best_score` by more than
+two standard errors of the difference between the two rates. The replay doubles a panel's
+anchor games. A `best.pt` that is not the checkpoint
 `best.json` names (`it`; a panel killed between its two writes) keeps its place and starts
 a pool of its own from that replay. A `best.json` written without `best_n`, or a `best.pt`
 that is missing or of another observation layout, is superseded by the next panel.
@@ -1233,7 +1239,9 @@ is reached exactly once and no build dead-ends.
   outcome. The live types are Island plus any type written on a permanent or a spell
   on the stack; each from-type the change would rewrite is paired with every live
   type and with one representative of the rest, and one inert pair declines. With
-  nothing to rewrite, the inert pair is the only action.
+  nothing to rewrite, the inert pair is the only action. The from-type is one of
+  the five basic types or, for Vision Charm, The Surgical Bay's Sphere (30 ids:
+  six from-types by five to-types).
 
 Per-name count globals (`belief`, `unseen`, `lib_counts`) are divided by
 `COUNT_SCALE` = 10, and the [CLS] projection ends in a LayerNorm, so neither enters
@@ -1331,13 +1339,25 @@ entries underflow to exactly zero probability and entropy stays clean.
   is in every checkpoint and stats.json report (`game_errors`). Once more than four
   games and 0.2% of the session's last 50,000 games have done so, the trainer saves
   and exits with code 3, which the launchers do not resume. A dead worker rebuilds
-  the pool once and replays every chunk it took down. A set of games that is not
-  back after 15 minutes has its workers killed and counts as the collector giving
-  up. When the collector gives up
+  the pool once and replays every chunk it took down; the rest of the old pool is
+  killed first, its inference slots are freed, and a pooled result block a worker
+  died holding goes back on the free list at the next moment nothing is in flight
+  (each block records its borrower's pid until the trainer has it). A set of games
+  that is not back after 15 minutes has its workers killed and counts as the
+  collector giving up, and so does an inference server that does not take the
+  iteration's weights and acknowledge them within a minute (it is killed). When the collector gives up
   (or the inference server is gone) the trainer saves the state at that iteration
   boundary and exits non-zero, and `deploy/fishrl-pc.sh` resumes it after 30 s
-  (`restarts.log`); three deaths in a row within five minutes of starting end the
-  session.
+  (`restarts.log`). A trainer that resumes and fails before finishing an iteration
+  writes nothing, so the launcher counts deaths that left `latest.pt` as it was, and
+  three in a row end the session. A training loop that has not come round in 30
+  minutes (a main thread stuck in a GPU call or waiting on a child raises nothing)
+  is ended by a watchdog thread with exit code 5, after a dump of every thread's
+  stack, and resumed like any other death. `--gpu` without CUDA exits with code 4
+  before anything is touched and is not resumed. SIGHUP is a graceful stop like
+  SIGTERM and SIGINT; the inference server and the collector workers ignore SIGINT
+  and SIGHUP, so a Ctrl-C or a closed terminal reaches a trainer whose children are
+  still there to finish the iteration.
 - **Frozen anchor**: a report-time save pairs the current policy with the previous
   report's, which is the pair the eval panel plays as "vs frozen self"; the anchor
   rolls forward after the save. `at_report` in the payload tells a resume to roll it
@@ -1352,7 +1372,13 @@ entries underflow to exactly zero probability and entropy stays clean.
   fresh workers rebuild the scenario pools, about 50 s for all 16. `ProcessPoolExecutor`'s own
   `max_tasks_per_child` is not used: on CPython 3.12 a retiring worker is replaced
   only if no other worker is idle, so the pool shrinks and can end with queued tasks
-  and no worker.
+  and no worker. Workers are always spawned: a fork of the trainer would copy its
+  dozens of threads' locks in whatever state they were in and would not read the
+  one-thread BLAS environment the collector sets for its workers. A worker takes its
+  inference slot under a lock shared with the others. Under `--collect-stream`
+  sets overlap, so there is no moment with nothing in flight: the workers of a
+  streamed run are not replaced and a block lost with a killed worker stays out of
+  the pool for the session.
 - **Recalibration**: the actor LR, entropy schedule and clip values are NOT carried
   over from v3. Choice-only minibatches raise the per-step entropy and clip-fraction
   baselines by about 1.3x, and the new architecture has a different gradient scale,

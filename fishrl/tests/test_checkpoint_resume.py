@@ -353,3 +353,37 @@ def test_stop_flushes_the_open_window_as_a_partial_report(tmp_path):
     assert rows[0]["it"] == 2 and rows[0]["iters"] == 2 and rows[0]["games_done"] == 2
     p = ckpt.load_checkpoint(latest)
     assert p["done"] == 2 and p["window"]["win_iters"] == 0
+
+
+def test_the_stall_watchdog_ends_a_loop_that_stopped_coming_round():
+    import threading
+    import time
+
+    from fishrl.train.train_loop import STALL_EXIT, _stall_watchdog
+    ended, hit = [], threading.Event()
+
+    def end(code):
+        ended.append(code)
+        hit.set()
+
+    beat = [time.monotonic()]
+    off = _stall_watchdog(beat, 0.2, end=end)
+    for _ in range(10):                          # a loop that comes round is left alone
+        time.sleep(0.05)
+        beat[0] = time.monotonic()
+    assert not ended
+    assert hit.wait(5.0) and ended == [STALL_EXIT]
+    off.set()
+
+
+def test_gpu_flag_without_cuda_exits_with_its_own_code(tmp_path):
+    import subprocess
+    import sys
+
+    from fishrl.train.train_loop import NO_GPU_EXIT
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    r = subprocess.run([sys.executable, "-m", "fishrl.train", "--gpu", "--iters", "1",
+                        "--ckpt-dir", str(tmp_path)], env=env, capture_output=True, text=True,
+                       timeout=300)
+    assert r.returncode == NO_GPU_EXIT, r.stdout + r.stderr
+    assert "CUDA is not available" in r.stdout and not os.listdir(tmp_path)

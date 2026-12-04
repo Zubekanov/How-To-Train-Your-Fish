@@ -1,7 +1,7 @@
 """Guided text-change masking (Config.text_change_mode, passed to
 fishrl.spaces.masking.atomic_mask).
 
-The 5x5 choose_text_change block collapses to one action per distinguishable outcome
+The choose_text_change block collapses to one action per distinguishable outcome
 in "guided" mode: for the type written on what the spell changes, every replacement
 that means something on the table (Island, and any type written on a permanent or a
 spell) plus one of the types that mean nothing, and a NO-OP = a from-type written on
@@ -137,3 +137,32 @@ def test_guided_effect_is_accepted_by_the_engine():
     frm, to = A.text_change_pair(li)
     assert E.complete_text_change(g, "p1", frm, to)   # the mask contract holds
     assert g.pending is None or g.pending.type != "choose_text_change"
+
+
+def test_vision_charm_may_name_the_sphere():
+    """Vision Charm's first choice is any land type. With The Surgical Bay on the
+    table, Sphere -> Island is an effect of its own: the Bay becomes an Island until
+    end of turn (a Dandan may then attack its controller). A spell limited to basic
+    types is never offered it."""
+    from fishrl.env.apply import apply_atomic
+    from fishrl.forgetful_fish.state import LAND_TYPES
+    g = _game_with_pending_text_change()
+    assert not any(frm == "Sphere" for frm, _to in
+                   map(A.text_change_pair, _tc_ids(masking.atomic_mask(g, "p1", "full"))))
+    slot = next(s for s in g.library if g.objects[s.instance_id].name == "The Surgical Bay")
+    g.library.remove(slot)
+    bay = slot.instance_id
+    g.objects[bay].controller = "p2"
+    g.players["p2"].battlefield.append(bay)
+    src = g.pending.context["resolving"]
+    g.pending = None
+    assert E.start_text_change(g, "p1", src, then="vision_land", change_targets=[],
+                               from_types=LAND_TYPES)
+    full = {A.text_change_pair(li) for li in _tc_ids(masking.atomic_mask(g, "p1", "full"))}
+    assert len(full) == 25 and {("Sphere", b) for b in A.BASICS} <= full
+    guided = {A.text_change_pair(li) for li in _tc_ids(masking.atomic_mask(g, "p1", "guided"))}
+    assert ("Sphere", "Island") in guided and ("Island", "Plains") in guided
+    assert guided <= full
+    assert "Island" not in g.objects[bay].type_line
+    assert apply_atomic(g, "p1", masking._pair("Sphere", "Island"))
+    assert "Island" in g.objects[bay].type_line and "Sphere" not in g.objects[bay].type_line

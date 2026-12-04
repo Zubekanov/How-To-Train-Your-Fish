@@ -12,12 +12,19 @@
 #  End with Ctrl-C or the dashboard's "End training session": either way the
 #  trainer checkpoints gracefully at the next iteration boundary. The button
 #  also closes the session (eval panel, dashboard, this script); Ctrl-C keeps
-#  the dashboard up until you press Enter, so the run can be read out.
+#  the dashboard up until you press Enter, so the run can be read out. Closing
+#  the terminal ends the session the same way, so start a run that is meant to
+#  last inside tmux:   tmux new -s fish deploy/fishrl-pc.sh
 #
-#  A trainer that dies any other way (a crash, the OOM killer) is resumed from
-#  $CKPT/latest.pt after 30 s. Three deaths in a row within 5 minutes of their
-#  start end the session instead: that is a fault a restart does not clear. So
-#  does the trainer's own exit for too many games raising in the workers.
+#  A trainer that dies any other way (a crash, the OOM killer, its own exit
+#  because the loop stalled) is resumed from $CKPT/latest.pt after 30 s. Three
+#  deaths in a row that saved nothing new end the session instead: that is a
+#  fault a restart does not clear. So do the trainer's own exits for too many
+#  games raising in the workers and for --gpu without CUDA (after a driver
+#  update: reboot).
+#
+#  The trainer's output is also appended to $CKPT/train.log, and each restart
+#  to $CKPT/restarts.log.
 #
 #  Extra training flags pass through:   deploy/fishrl-pc.sh --max-hours 12
 #  Environment: FISHRL_PY (default ~/.venv/bin/python),
@@ -34,12 +41,32 @@ cd "$REPO"
 # trainer hasn't made it yet. A TEARDOWN left by a session that died before
 # consuming it is not ours to honour.
 mkdir -p "$CKPT"
+
+# A second session on a directory that has one would take the first one's
+# dashboard and eval panel down with it.
+if "$PY" -c 'import sys
+from fishrl.train.locks import is_locked
+from fishrl.train.ownership import trainer_lock_path
+sys.exit(0 if is_locked(trainer_lock_path(sys.argv[1])) else 1)' "$CKPT"; then
+    echo "[fishrl-pc] a trainer is already running on $CKPT (trainer.lock is held); not starting a second session."
+    exit 1
+fi
 rm -f "$CKPT/TEARDOWN"
 
-SERVE_PAT="fishrl.serve --ckpt-dir $CKPT"
-EVAL_PAT="fishrl.eval.parallel_panel --ckpt-dir $CKPT"
-cleanup() {
+# With the arguments that follow the directory, so that another lineage whose
+# path begins with this one is not matched.
+SERVE_PAT="fishrl.serve --ckpt-dir $CKPT --allow-actions"
+EVAL_PAT="fishrl.eval.parallel_panel --ckpt-dir $CKPT --follow"
+PANEL_PID=""
+stop_panel() {
+    # the panel runs in a session of its own, so its process group is the follow
+    # loop, the panel in flight and that panel's workers
+    [[ -n "$PANEL_PID" ]] && kill -- "-$PANEL_PID" 2>/dev/null || true
     pkill -f -- "$EVAL_PAT" 2>/dev/null || true
+    PANEL_PID=""
+}
+cleanup() {
+    stop_panel
     pkill -f -- "$SERVE_PAT" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -54,10 +81,11 @@ pkill -f -- "$SERVE_PAT" 2>/dev/null || true          # stale instance on the po
 # trainer start: one that outlived a dead trainer may be on its way out.
 : >"$CKPT/eval-panel.log"
 start_panel() {
-    pkill -f -- "$EVAL_PAT" 2>/dev/null || true
-    "$PY" -m fishrl.eval.parallel_panel --ckpt-dir "$CKPT" --follow 900 \
+    stop_panel
+    setsid "$PY" -m fishrl.eval.parallel_panel --ckpt-dir "$CKPT" --follow 900 \
         --reserve-cores 12 --affinity 16,17,18,19,20,21,22,23,24,25,26,27 \
         --seat-diag-games 48 >>"$CKPT/eval-panel.log" 2>&1 &
+    PANEL_PID=$!
 }
 
 # Open the address the dashboard actually binds (lan_ip(), the helper
@@ -78,31 +106,40 @@ fi
 # Triton, which Linux PyTorch wheels bundle (1348 vs 1082 it/h, DESIGN 6.6).
 read -r -a REGIME <"$REPO/deploy/train-v4.args"
 trap ':' INT                       # the script outlives Ctrl-C; the trainer gets the default
+# A closed terminal: the trainer checkpoints and exits on the hangup (it sets its
+# own handler), and this script and the log's tee stay to see that through.
+trap '' HUP
+saved() { stat -c '%y %s' "$CKPT/latest.pt" 2>/dev/null || true; }
 set +e
-early_deaths=0
+stalled=0
 while :; do
     start_panel
-    started=$SECONDS
-    "$PY" -m fishrl.train --resume --iters 0 --ckpt-dir "$CKPT" "${REGIME[@]}" \
+    before="$(saved)"
+    # tee -i: Ctrl-C is for the trainer; a tee that died of it would break the
+    # trainer's next print
+    PYTHONUNBUFFERED=1 "$PY" -m fishrl.train --resume --iters 0 --ckpt-dir "$CKPT" "${REGIME[@]}" \
         --report-every-seconds 900 --report-winrate-games 0 \
         --checkpoint-every-seconds 900 \
         --gpu --collect-workers 16 --reserve-cores 2 \
         --collect-affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
-        --pipeline-collect --infer-server --compile "$@"
-    rc=$?
+        --pipeline-collect --infer-server --compile "$@" 2>&1 | tee -ia "$CKPT/train.log"
+    rc=${PIPESTATUS[0]}
     # 0: a requested stop or a reached cap. 2: bad arguments. 3: too many games
-    # raised in the workers (a fault a restart would play into again). 130/143:
-    # interrupted or terminated before the graceful handler was up. None of these
-    # is resumed.
-    case "$rc" in 0|2|3|130|143) break ;; esac
+    # raised in the workers (a fault a restart would play into again). 4: --gpu
+    # without CUDA. 130/143: interrupted or terminated before the graceful handler
+    # was up. None of these is resumed.
+    case "$rc" in 0|2|3|4|130|143) break ;; esac
     [[ -f "$CKPT/TEARDOWN" ]] && break
-    if (( SECONDS - started < 300 )); then
-        early_deaths=$((early_deaths + 1))
+    # A trainer that resumes and fails before finishing an iteration writes
+    # nothing; one that got anywhere saves that state on its way out.
+    if [[ "$(saved)" == "$before" ]]; then
+        stalled=$((stalled + 1))
     else
-        early_deaths=0
+        stalled=0
     fi
-    if (( early_deaths >= 3 )); then
-        echo "[fishrl-pc] trainer died $early_deaths times in a row soon after starting (last code $rc); not restarting."
+    if (( stalled >= 3 )); then
+        echo "[fishrl-pc] $(date '+%F %T') trainer died $stalled times in a row without saving anything new (last code $rc); not restarting." \
+            | tee -a "$CKPT/restarts.log"
         break
     fi
     echo "[fishrl-pc] $(date '+%F %T') trainer died (code $rc); resuming from $CKPT/latest.pt in 30 s (Ctrl-C to end the session)" \
@@ -116,7 +153,7 @@ set -e
 # useful (the next session evaluates the final checkpoint anyway).
 echo
 echo "[fishrl-pc] trainer exited (code $rc); stopping the eval panel..."
-pkill -f -- "$EVAL_PAT" 2>/dev/null || true
+stop_panel
 
 if (( rc == 0 )); then
     ended="Session ended; the trainer checkpointed to $CKPT/latest.pt."

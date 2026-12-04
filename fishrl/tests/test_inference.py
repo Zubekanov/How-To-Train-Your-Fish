@@ -71,7 +71,7 @@ def server():
 def test_served_equals_local_and_weight_swap(server):
     actor = _actor(0)
     server.push_weights(_blob(actor))
-    cl = _Client(server.shm.name, server.nslots, timeout=30.0)
+    cl = _Client(server.shm.name, server.nslots, server.claim_lock, timeout=30.0)
     sa = ServedActor(cl)
     rng = np.random.default_rng(1)
     xs, masks = _inputs(rng)
@@ -104,7 +104,7 @@ def test_concurrent_clients_get_their_own_answers(server):
 
     def hammer(i: int):
         try:
-            cl = _Client(server.shm.name, server.nslots, timeout=30.0)
+            cl = _Client(server.shm.name, server.nslots, server.claim_lock, timeout=30.0)
             sa = ServedActor(cl)
             with torch.no_grad():
                 want = actor.log_probs(xs[i:i + 1], masks[i:i + 1])
@@ -132,7 +132,7 @@ def test_cuda_graphed_server_matches_local():
     try:
         actor = _actor(5)
         srv.push_weights(_blob(actor))
-        cl = _Client(srv.shm.name, srv.nslots, timeout=60.0)
+        cl = _Client(srv.shm.name, srv.nslots, srv.claim_lock, timeout=60.0)
         sa = ServedActor(cl)
         rng = np.random.default_rng(9)
         xs, masks = _inputs(rng, n=4)
@@ -178,7 +178,7 @@ def test_no_server_times_out_not_hangs():
     try:
         buf = np.ndarray((shm.size // 4,), dtype=np.int32, buffer=shm.buf)
         buf[:] = 0
-        cl = _Client(shm.name, 4, timeout=0.3)
+        cl = _Client(shm.name, 4, threading.Lock(), timeout=0.3)
         sa = ServedActor(cl)
         with pytest.raises(InferenceTimeout):
             sa.log_probs(torch.zeros(1, OBS_DIM), torch.ones(1, A.N))
@@ -212,3 +212,93 @@ def test_end_to_end_parallel_collection_with_server():
                 assert s.mask[s.action] == 1, "illegal action recorded"
     finally:
         pcol.close()
+
+
+def _claim_in_child(shm_name, nslots, lock, slow, go, out, done):
+    from fishrl.train import inference as I
+    if slow:                                   # descheduled between reading a slot's owner
+        alive = I._pid_alive                   # and writing its own pid
+
+        def slow_alive(pid):
+            import time
+            time.sleep(0.02)
+            return alive(pid)
+        I._pid_alive = slow_alive
+    go.wait(60)                                # both at once
+    cl = I._Client(shm_name, nslots, lock)
+    out.put(cl.slot)
+    done.wait(60)                              # hold the slot until both have claimed
+
+
+def test_two_workers_starting_together_take_different_slots():
+    """Both slots belong to workers that have exited; the two new workers see that at
+    the same moment, one of them slowly."""
+    import multiprocessing
+    import subprocess
+    import sys
+    from multiprocessing import shared_memory
+
+    from fishrl.train.inference import _views
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    ctx = multiprocessing.get_context("spawn")
+    shm = shared_memory.SharedMemory(create=True, size=2 * slot_bytes())
+    try:
+        hdr, _req, _rsp = _views(shm, 2)
+        hdr[:] = 0
+        hdr[:, 0] = gone.pid
+        lock, go, out, done = ctx.Lock(), ctx.Barrier(2), ctx.Queue(), ctx.Event()
+        ps = [ctx.Process(target=_claim_in_child,
+                          args=(shm.name, 2, lock, slow, go, out, done))
+              for slow in (False, True)]
+        for p in ps:
+            p.start()
+        slots = sorted(out.get(timeout=120) for _ in ps)
+        done.set()
+        for p in ps:
+            p.join(30)
+        assert slots == [0, 1]
+        del hdr, _req, _rsp
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+def test_reset_claims_frees_every_slot_and_the_lock():
+    from fishrl.train.inference import _views
+    srv = InferenceServer(LITE, workers=1)
+    try:
+        cls = [_Client(srv.shm.name, srv.nslots, srv.claim_lock) for _ in range(3)]
+        assert sorted(c.slot for c in cls) == [0, 1, 2]
+        held = srv.claim_lock
+        held.acquire()                         # a worker killed inside its claim
+        srv.reset_claims()
+        hdr, _req, _rsp = _views(srv.shm, srv.nslots)
+        assert not hdr[:, 0].any() and srv.claim_lock is not held
+        del hdr, _req, _rsp
+        again = _Client(srv.shm.name, srv.nslots, srv.claim_lock)
+        assert again.slot == 0
+        for c in cls + [again]:
+            c.hdr = c.req = c.rsp = None
+            c.shm.close()
+    finally:
+        srv.close()
+
+
+@pytest.mark.skipif(not __import__("os").name == "posix", reason="SIGSTOP")
+def test_a_server_that_stops_reading_is_killed_not_waited_for():
+    """The weights are far larger than the pipe buffer, so the send itself blocks on a
+    server that has stopped reading."""
+    import os
+    import signal
+    srv = InferenceServer(LITE, workers=1)
+    try:
+        blob = pickle.dumps({"actor": np_state(_actor(0)), "pad": bytes(4 << 20)})
+        srv.push_weights(blob)
+        os.kill(srv.proc.pid, signal.SIGSTOP)
+        with pytest.raises(InferenceTimeout):
+            srv.push_weights(blob, timeout=1.0)
+        srv.proc.join(10)
+        assert not srv.proc.is_alive()
+    finally:
+        srv.close()

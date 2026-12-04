@@ -16,6 +16,7 @@ import gc
 import os
 import platform
 import signal
+import threading
 import time
 from dataclasses import dataclass
 
@@ -152,6 +153,32 @@ class TooManyGameErrors(RuntimeError):
 
 
 GAME_ERRORS_EXIT = 3
+NO_GPU_EXIT = 4                # --gpu without CUDA; not resumed either
+STALL_EXIT = 5                 # the loop stopped coming round; resumed from the last save
+STALL_SECONDS = 1800.0
+
+
+def _stall_watchdog(beat: list, limit_s: float, end=os._exit):
+    """End the process when the training loop has not come round in `limit_s` seconds
+    (`beat[0]` is the monotonic time of its last pass): a main thread stuck in a GPU
+    call or on a child process raises nothing, so nothing else would restart it.
+    Returns the event that stops the watch."""
+    import faulthandler
+    import threading
+    off = threading.Event()
+
+    def watch():
+        while not off.wait(min(60.0, limit_s / 4)):
+            idle = time.monotonic() - beat[0]
+            if idle > limit_s:
+                print(f"[stall] no iteration finished in {idle:.0f} s; exiting with code "
+                      f"{STALL_EXIT} to be resumed from the last checkpoint", flush=True)
+                faulthandler.dump_traceback(all_threads=True)
+                end(STALL_EXIT)
+                return
+
+    threading.Thread(target=watch, daemon=True, name="stall-watchdog").start()
+    return off
 GAME_ERROR_WINDOW = 50_000     # games; the session ends above 1 skipped game in 500 of them
 
 
@@ -715,20 +742,27 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # stop for processes you can't signal (another console on Windows; the fishrl.serve
     # "End session" button). The file is CONSUMED on trigger, so under systemd
     # (Restart=always) the restarted trainer doesn't immediately re-stop -- which is
-    # also why the ODROID dashboard stops via systemctl, not this file.
+    # also why the ODROID dashboard stops via systemctl, not this file. One left by
+    # an earlier session is cleared by the entry point before it takes trainer.lock.
     stop_file = (os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), "STOP")
                  if checkpoint_path is not None else None)
-    if stop_file is not None and os.path.exists(stop_file):
-        try:                                             # a STOP predating this process is not
-            os.remove(stop_file)                         # ours to honor -- clearing it stops a
-            log("[stop] cleared a stale STOP from a previous session")  # leftover from killing a
-        except OSError:                                  # fresh --resume start dead on arrival
-            pass
     if checkpoint_path is not None:
         def _on_signal(signum, frame):
             stop["v"] = True
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            prev_handlers[sig] = signal.signal(sig, _on_signal)
+        # SIGHUP: the terminal the session was started from has closed
+        hup = getattr(signal, "SIGHUP", None)
+        if hup is not None:
+            # multiprocessing's resource tracker is a process of its own in the
+            # terminal's group and ignores only SIGINT and SIGTERM itself. Started
+            # here with the hangup ignored, which it inherits, it is still there to
+            # unlink the shared memory when the trainer has checkpointed and exits.
+            from multiprocessing import resource_tracker
+            was = signal.signal(hup, signal.SIG_IGN)
+            resource_tracker.ensure_running()
+            signal.signal(hup, was)
+        for sig in (signal.SIGTERM, signal.SIGINT, hup):
+            if sig is not None:
+                prev_handlers[sig] = signal.signal(sig, _on_signal)
 
     # Parallel local collection (opt-in): a persistent pool of collector worker
     # processes that plays each iteration's games with THIS iteration's weights.
@@ -769,6 +803,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     stream_it = 0                      # spec-set counter (seeds / league sampling streams)
 
     resuming = resume_path is not None and os.path.exists(resume_path)
+    watch_off = threading.Event()
     try:
         if resuming:
             payload = ckpt.load_checkpoint(resume_path, map_location=cfg.device)
@@ -856,7 +891,11 @@ def train(cfg: Config, models: Models | None = None, log=print,
         last_report = last_ckpt = run_start
         win_start_elapsed = total_elapsed() - win_carry
 
+        beat = [time.monotonic()]
+        if checkpoint_path is not None:
+            watch_off = _stall_watchdog(beat, STALL_SECONDS)
         while cfg.iters <= 0 or done < cfg.iters:
+            beat[0] = time.monotonic()
             if max_seconds is not None and total_elapsed() > max_seconds:
                 log(f"[stop] wall-clock budget {max_seconds:.0f}s reached at it={done}")
                 break
@@ -912,7 +951,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             pipe_pending = (specs, metas, pcol.submit(m, specs, done, per_game=True))
                         specs, metas, futs = pipe_pending
                         bufs = pcol.gather(futs, len(specs))
-                        if pcol.renew_workers_if_due():      # nothing in flight here
+                        if pcol.between_sets():      # nothing in flight here
                             log(f"[pcollect] collector workers replaced at it={done}")
                         nspecs, nmetas = _pspecs(done + 1)
                         pipe_pending = (nspecs, nmetas,
@@ -1116,6 +1155,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     time.perf_counter() - last_ckpt >= cfg.checkpoint_every_seconds:
                 _checkpoint()                            # cheap state save, no eval
                 last_ckpt = time.perf_counter()
+        watch_off.set()
         _flush_ticks()                                   # whatever is buffered, out to disk
         # Nothing has changed since a save at this iteration with no window open (a
         # report just ran): that save, with its anchor pair, stays the newest.
@@ -1131,6 +1171,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
         elif not fresh:
             _checkpoint()
     finally:
+        watch_off.set()
         if pcol is not None:
             pcol.close()
         for sig, h in prev_handlers.items():

@@ -58,9 +58,10 @@ def _init(cfg_dict: dict, models_state: dict, frozen_state: dict, max_decisions:
     against the trainer's P-core-pinned collectors (see Config.collect_affinity)."""
     import torch
 
-    from fishrl.train.pcollect import _apply_affinity
+    from fishrl.train.pcollect import _apply_affinity, die_with_parent
     from fishrl.train.train_loop import build_models, config_from_checkpoint, _load_model_state
 
+    die_with_parent()                      # a panel killed for running too long
     torch.set_num_threads(1)
     _apply_affinity(affinity or [])
     cfg = config_from_checkpoint(cfg_dict, device="cpu")   # full architecture + action space
@@ -282,9 +283,14 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
     `replay(best_path, counts, shift)` has the stored best play that many anchor
     games on seeds shifted by `shift`, and returns {"it": its iteration, "fresh":
     {anchor: [wins, games]}}, or None when best.pt cannot be played. Each replay is
-    pooled into best.json's `remeasured`, and the stored `best_score` / `best_n`
-    become the maximin of that pool. A best.pt that is not the checkpoint best.json
-    describes (`it`) starts a pool of its own from this replay. When best.pt is
+    scored as a panel is (its own maximin, `replay_scores`), and the stored
+    `best_score` is the mean of those scores, `best_n` the games behind them. The
+    minimum of several noisy rates reads low, and lower the fewer the games, so the
+    bar is an average of minima over panels of the challenger's size and not the
+    minimum of the pooled rates, which would hold a 100-game panel against a figure
+    with almost none of that bias. The pooled counts stay in `remeasured` for the
+    record. A best.pt that is not the checkpoint best.json describes (`it`) starts
+    over from this replay. When best.pt is
     missing or unplayable there is nothing to hold the panel against and it becomes
     the best.
 
@@ -324,9 +330,15 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
                 e = pool.setdefault(a, [0, 0])
                 e[0] += int(w)
                 e[1] += int(g)
-            p_score, p_low, p_n = best_score({"fresh": pool})
-            prev.update(remeasured=pool, replays=k, best_score=p_score,
-                        best_low_anchor=p_low, best_n=p_n)
+            r_score, _r_low, r_n = best_score(again)
+            scores = list(prev.get("replay_scores") or [])
+            if r_n:
+                scores.append([r_score, r_n])
+            if scores:
+                prev.update(best_score=sum(s for s, _n in scores) / len(scores),
+                            best_n=sum(n for _s, n in scores),
+                            best_low_anchor=best_score({"fresh": pool})[1])
+            prev.update(remeasured=pool, replays=k, replay_scores=scores)
             _write_meta(meta_path, prev)
     if prev is not None and not beats(score, n, float(prev["best_score"]),
                                       int(prev["best_n"])):
@@ -335,7 +347,7 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
     # best.json first: if the panel dies between the two writes, the next one finds
     # a best.pt that is not the checkpoint best.json describes and re-measures it
     _write_meta(meta_path, {**r, "best_score": score, "best_low_anchor": low_anchor,
-                            "best_n": n, "remeasured": {}, "replays": 0,
+                            "best_n": n, "remeasured": {}, "replays": 0, "replay_scores": [],
                             "best_metric": "maximin-scripted-anchors-fresh"})
     save_checkpoint(best_path, payload)
     return True
@@ -598,6 +610,9 @@ def run_once(args, ckpt_path: str, allow_harvest: bool) -> None:
     )
 
 
+PANEL_TIMEOUT_S = 3600.0      # a panel takes minutes
+
+
 def run_once_isolated(args, ckpt_path: str, allow_harvest: bool) -> None:
     """`run_once` in a ONE-SHOT child process, for --follow mode only.
 
@@ -617,11 +632,17 @@ def run_once_isolated(args, ckpt_path: str, allow_harvest: bool) -> None:
     exit into a fatal BrokenProcessPool in the follow loop (observed live:
     row written, [eval] printed, then the pool raised and the service died).
     Here a nonzero exitcode is a logged warning; the row, if the panel truly
-    failed mid-flight, is simply missing until the next cycle retries."""
+    failed mid-flight, is simply missing until the next cycle retries. A panel
+    still running after PANEL_TIMEOUT_S is killed, and its workers go with it."""
     ctx = mp.get_context("spawn")
     p = ctx.Process(target=run_once, args=(args, ckpt_path, allow_harvest))
     p.start()
-    p.join()
+    p.join(PANEL_TIMEOUT_S)
+    if p.is_alive():
+        p.kill()
+        p.join(30)
+        print(f"[eval] panel not finished after {PANEL_TIMEOUT_S:.0f} s; killed", flush=True)
+        return
     if p.exitcode != 0:
         print(f"[eval] panel child exited {p.exitcode}; if no [eval] line printed "
               f"above, this cycle's panel was lost (next one in --follow s)", flush=True)

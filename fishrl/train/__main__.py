@@ -24,7 +24,7 @@ _N_THREADS = preconfigure()
 from fishrl.eval.metrics import collect_eval_batch, critic_metrics, panel_winrates     # noqa: E402
 from fishrl.train import checkpoint as ckpt                                            # noqa: E402
 from fishrl.train.config import Config, resolve_device                                 # noqa: E402
-from fishrl.train.train_loop import (GAME_ERRORS_EXIT, TooManyGameErrors,               # noqa: E402
+from fishrl.train.train_loop import (GAME_ERRORS_EXIT, NO_GPU_EXIT, TooManyGameErrors,  # noqa: E402
                                      build_models, config_from_checkpoint, train)
 
 def main():
@@ -116,7 +116,7 @@ def main():
                     help="critic trunk widths, comma-separated (default 512,256)")
     ap.add_argument("--text-change", choices=["full", "guided", "auto"],
                     default=Config.text_change_mode,
-                    help="choose_text_change action space: full 25-way, guided "
+                    help="choose_text_change action space: full (every from/to pair), guided "
                          "{EFFECT, NO-OP}, or auto (EFFECT forced)")
     # runtime knobs (resume-tunable)
     ap.add_argument("--critic-deckout-aux", type=float, default=None,
@@ -190,6 +190,13 @@ def main():
 
     if args.gpu:
         import torch
+        if not torch.cuda.is_available():
+            # A driver updated under a running system leaves CUDA unusable until the
+            # next reboot. Training on the CPU instead would run the session at a
+            # fraction of its speed for as long as nobody looked.
+            print("[gpu] --gpu was given but CUDA is not available (after a driver "
+                  "update: reboot); not training on the CPU instead", flush=True)
+            sys.exit(NO_GPU_EXIT)
         # TF32 tensor-core matmul path on Ampere+ (the 3060): ~free for RL and faster for
         # the head GEMMs. Harmless on CPU / older GPUs (the flags are simply ignored).
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -215,6 +222,14 @@ def main():
     # no trainer anywhere (observed 2026-08-06: launcher starts dashboard+panel
     # first, trainer lost the race). A real trainer holds the lock CONTINUOUSLY
     # for its whole life, so retrying cannot false-pass; it only rides out probes.
+    # A STOP that predates this process is not this session's to honour. Cleared
+    # before the lock is taken: the dashboard offers its stop button only while the
+    # lock is held, so a STOP that appears from here on is a request to this trainer.
+    try:
+        os.remove(os.path.join(args.ckpt_dir, "STOP"))
+        print("[stop] cleared a stale STOP from a previous session", flush=True)
+    except OSError:
+        pass
     _trainer_lock = None                                  # noqa: F841 -- held for process life
     for _ in range(12):
         _trainer_lock = hold_lockfile(ownership.trainer_lock_path(args.ckpt_dir))

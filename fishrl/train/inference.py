@@ -115,27 +115,34 @@ def load_np_state(net, state: dict) -> None:
 class _Client:
     """One worker's slot: claim on construction, release at exit."""
 
-    def __init__(self, shm_name: str, nslots: int, timeout: float = 5.0):
+    CLAIM_WAIT_S = 10.0
+
+    def __init__(self, shm_name: str, nslots: int, lock, timeout: float = 5.0):
+        """`lock` is the server's claim_lock: the slot table is read and written
+        under it, so two workers starting together cannot take the same slot."""
         self.shm = shared_memory.SharedMemory(name=shm_name)
         self.nslots = nslots
         self.timeout = timeout
         self.hdr, self.req, self.rsp = _views(self.shm, nslots)
-        self.slot = self._claim()
+        self.slot = self._claim(lock)
         atexit.register(self.release)
 
-    def _claim(self) -> int:
+    def _claim(self, lock) -> int:
         pid = os.getpid()
-        for sweep in range(2):
-            for s in range(self.nslots):
-                cur = int(self.hdr[s, 0])
-                # sweep 0 takes free slots; sweep 1 reclaims dead claimants
-                # (recycled workers that died without releasing)
-                if cur == 0 or (sweep == 1 and not _pid_alive(cur)):
-                    self.hdr[s, 0] = pid
-                    time.sleep(0.002)                       # settle a racing writer
-                    if int(self.hdr[s, 0]) == pid:
+        if not lock.acquire(timeout=self.CLAIM_WAIT_S):
+            raise RuntimeError("inference slot table is locked")
+        try:
+            for sweep in range(2):
+                for s in range(self.nslots):
+                    cur = int(self.hdr[s, 0])
+                    # sweep 0 takes free slots; sweep 1 those of claimants that died
+                    # without releasing
+                    if cur == 0 or (sweep == 1 and not _pid_alive(cur)):
+                        self.hdr[s, 0] = pid
                         self.hdr[s, 1] = _IDLE
                         return s
+        finally:
+            lock.release()
         raise RuntimeError("no free inference slot")
 
     def release(self) -> None:
@@ -245,8 +252,14 @@ def _serve_main(shm_name: str, nslots: int, conn, lite: dict) -> None:
     """Poll slots, batch pending requests per net, answer. Weights and stop
     arrive on `conn`; every weights message is ACKed after it is applied."""
     import multiprocessing
+    import signal
     import threading
 
+    # Ctrl-C and a terminal's hangup reach every process of its foreground group;
+    # the trainer checkpoints on them and then stops the server itself
+    for sig in (signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, signal.SIG_IGN)
     torch.set_num_threads(2)                # tensor glue only; the math is on `dev`
     parent = multiprocessing.parent_process()
     if parent is not None:                  # die with the trainer, however it exits
@@ -325,6 +338,8 @@ class InferenceServer:
         self.shm = shared_memory.SharedMemory(create=True, size=size)
         np.ndarray((size // 4,), dtype=np.int32, buffer=self.shm.buf)[:] = 0
         ctx = multiprocessing.get_context("spawn")
+        self._ctx = ctx
+        self.claim_lock = ctx.Lock()             # see _Client
         self.conn, child = ctx.Pipe()
         self.proc = ctx.Process(
             target=_serve_main,
@@ -334,12 +349,41 @@ class InferenceServer:
             daemon=True)
         self.proc.start()
 
+    def reset_claims(self) -> None:
+        """Free every slot and replace the claim lock. For the moment between two
+        sets of workers, when no client is alive: the old ones may have died holding
+        a slot or the lock."""
+        hdr, _req, _rsp = _views(self.shm, self.nslots)
+        hdr[:, 0] = 0
+        del hdr, _req, _rsp
+        self.claim_lock = self._ctx.Lock()
+
     def push_weights(self, blob: bytes, timeout: float = 60.0) -> None:
         """Apply this iteration's learner weights and wait for the ACK, so no
-        game of the iteration can be served with stale weights."""
-        self.conn.send(("weights", blob))
-        if not self.conn.poll(timeout):
-            raise InferenceTimeout("server did not ack weights")
+        game of the iteration can be served with stale weights. A server that does
+        not take the weights and answer within `timeout` is killed and
+        InferenceTimeout raised."""
+        import threading
+        err: list = []
+
+        def send():
+            try:
+                self.conn.send(("weights", blob))
+            except Exception as e:                          # noqa: BLE001
+                err.append(e)
+
+        # the blob is far larger than the pipe buffer, so send() blocks until the
+        # server reads it: on a thread, so a server that has stopped reading cannot
+        # hold the trainer
+        t = threading.Thread(target=send, daemon=True, name="infer-push")
+        t0 = time.monotonic()
+        t.start()
+        t.join(timeout)
+        if not t.is_alive() and err:
+            raise err[0]
+        if t.is_alive() or not self.conn.poll(max(0.0, timeout - (time.monotonic() - t0))):
+            self.proc.kill()                                # also ends the blocked send
+            raise InferenceTimeout(f"server did not take and ack weights in {timeout:.0f} s")
         assert self.conn.recv() == ("ok",)
 
     def close(self) -> None:

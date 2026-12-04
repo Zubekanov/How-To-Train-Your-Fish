@@ -26,6 +26,7 @@ CMP_K = 20         # compound working-list size (attackers/blockers ≤ creature
 COLORS = ("W", "U", "B", "R", "G")
 ABIL_SLOTS = 2     # max activated abilities per permanent (Svyelunite / Surgical Bay)
 BASICS = ("Plains", "Island", "Swamp", "Mountain", "Forest")
+LAND_TYPES = BASICS + ("Sphere",)   # a text change's from-type: Vision Charm may name any
 
 # ── Block layout: ordered (name, size). Offsets are derived below. ─────────────
 _LAYOUT = [
@@ -42,7 +43,7 @@ _LAYOUT = [
     ("PLAY_ORDER", 2),            # choose_play_order: 0=first, 1=second
     ("MULLIGAN", 2),              # mulligan: 0=keep, 1=mulligan
     ("FOF_CHOOSE", 2),            # fof_choose: 0=pile1, 1=pile2
-    ("TEXT_CHANGE", len(BASICS) * len(BASICS)),  # choose_text_change: from*5 + to
+    ("TEXT_CHANGE", len(LAND_TYPES) * len(BASICS)),  # choose_text_change: from*5 + to
     ("PICK_SINGLE", PICK_K),      # pick one item from the pending's single-pick list
     ("PICK_NONE", 1),             # decline a "may" pick / find nothing
     ("TARGET_CANCEL", 1),         # cancel a choose_targets cast
@@ -85,4 +86,4 @@ def decode(action: int) -> tuple[str, int]:
 
 def text_change_pair(local: int) -> tuple[str, str]:
     """Decode a TEXT_CHANGE local index into (from_type, to_type)."""
-    return BASICS[local // len(BASICS)], BASICS[local % len(BASICS)]
+    return LAND_TYPES[local // len(BASICS)], BASICS[local % len(BASICS)]

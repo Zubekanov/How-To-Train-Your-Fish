@@ -1570,9 +1570,7 @@ def start_text_change(g: GameState, player: str, source_iid: str, *, then: str,
                       from_types=None) -> bool:
     """Pause while `player` picks 'turn X to Y'. Crystal Spray / Mind Bend allow
     basic land types on both sides; Vision Charm's FIRST choice is any land type
-    (`from_types`) while the second must still be basic. (The RL action space's
-    TEXT_CHANGE block is basics x basics, so a policy seat can never pick the
-    Sphere from-type — same reach as before this fix; AI seats can.)"""
+    (`from_types`) while the second must still be basic."""
     g.pending = PendingDecision(type="choose_text_change", player=player, context={
         "from_types": list(from_types or BASIC_TYPES), "to_types": list(BASIC_TYPES), "then": then,
         "change_targets": list(change_targets),

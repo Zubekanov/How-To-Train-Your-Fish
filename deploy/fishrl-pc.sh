@@ -31,6 +31,9 @@
 #               FISHRL_CKPT (default <repo>/checkpoints-v4).
 # ============================================================================
 set -euo pipefail
+# Until the trainer is up, Ctrl-C ends the script (the start-up commands below
+# would otherwise absorb it).
+trap 'exit 130' INT
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${FISHRL_PY:-$HOME/.venv/bin/python}"
@@ -146,7 +149,6 @@ while :; do
         | tee -a "$CKPT/restarts.log"
     sleep 30 || break
 done
-set -e
 
 # The eval panel only checks trainer.lock between panels; an in-flight one
 # would keep grinding after the session is over. Nothing it produces now is

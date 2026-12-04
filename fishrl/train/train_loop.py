@@ -160,7 +160,7 @@ STALL_SECONDS = 1800.0
 
 def _stall_watchdog(beat: list, limit_s: float, end=os._exit):
     """End the process when the training loop has not come round in `limit_s` seconds
-    (`beat[0]` is the monotonic time of its last pass): a main thread stuck in a GPU
+    (`beat[0]` changes on every pass): a main thread stuck in a GPU
     call or on a child process raises nothing, so nothing else would restart it.
     Returns the event that stops the watch."""
     import faulthandler
@@ -168,8 +168,14 @@ def _stall_watchdog(beat: list, limit_s: float, end=os._exit):
     off = threading.Event()
 
     def watch():
-        while not off.wait(min(60.0, limit_s / 4)):
-            idle = time.monotonic() - beat[0]
+        # Idle time is counted in this thread's own wake-ups, so time the whole
+        # process spent stopped (Ctrl-Z, a suspended machine) is not held against it.
+        step = min(60.0, limit_s / 4)
+        seen, idle, then = beat[0], 0.0, time.monotonic()
+        while not off.wait(step):
+            now = time.monotonic()
+            idle = idle + min(now - then, 2 * step) if beat[0] == seen else 0.0
+            seen, then = beat[0], now
             if idle > limit_s:
                 print(f"[stall] no iteration finished in {idle:.0f} s; exiting with code "
                       f"{STALL_EXIT} to be resumed from the last checkpoint", flush=True)
@@ -743,7 +749,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # "End session" button). The file is CONSUMED on trigger, so under systemd
     # (Restart=always) the restarted trainer doesn't immediately re-stop -- which is
     # also why the ODROID dashboard stops via systemctl, not this file. One left by
-    # an earlier session is cleared by the entry point before it takes trainer.lock.
+    # an earlier session is cleared by the entry point as it takes trainer.lock.
     stop_file = (os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), "STOP")
                  if checkpoint_path is not None else None)
     if checkpoint_path is not None:

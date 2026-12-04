@@ -536,6 +536,7 @@ class ParallelCollector:
             import multiprocessing
             from multiprocessing import shared_memory
             ctx = multiprocessing.get_context("spawn")
+            self._pool_ctx = ctx
             self._pool_free = ctx.Queue()
             lease = ctx.RawArray("i", n_blocks)
             self._lease = np.frombuffer(lease, dtype=np.int32)
@@ -568,12 +569,12 @@ class ParallelCollector:
     # A set of games normally takes seconds, a pool warm-up under a minute and the
     # retry backoffs four: past this the set is not coming back.
     SET_TIMEOUT_S = 900.0
-    # Workers are replaced after this many sets as a backstop against a slow leak in
-    # a worker (the one known leak, torch tensor unpickling of the weights, is fixed
-    # at the source by the numpy transport format; see inference.np_state). A fresh
-    # pool rebuilds every scenario pool in every worker (~50 s for 16 of them), so
-    # this is set where that is rare: about once in five hours.
-    RENEW_SETS = 8192
+    # Workers are replaced this often as a backstop against a slow leak in a worker
+    # (the one known leak, torch tensor unpickling of the weights, is fixed at the
+    # source by the numpy transport format; see inference.np_state). A fresh pool
+    # rebuilds every scenario pool in every worker (~50 s for 16 of them), so this
+    # is set where that is rare.
+    RENEW_EVERY_S = 5 * 3600.0
 
     def _new_executor(self) -> ProcessPoolExecutor:
         # Spawned, never forked: the trainer has dozens of threads (CUDA, decode,
@@ -584,7 +585,7 @@ class ParallelCollector:
         # be left with queued tasks and no worker at all.
         import multiprocessing
         self._gen += 1
-        self._sets = 0
+        self._born = time.monotonic()
         return ProcessPoolExecutor(max_workers=self.workers,
                                    mp_context=multiprocessing.get_context("spawn"),
                                    initializer=_winit, initargs=(self._lite,))
@@ -592,10 +593,10 @@ class ParallelCollector:
     def between_sets(self) -> bool:
         """Housekeeping for the moment nothing is in flight (between a gather and the
         next submit): blocks lost with a killed pool go back on the free list, and the
-        worker processes are replaced once RENEW_SETS sets have been gathered. True if
-        they were."""
+        worker processes are replaced once they are RENEW_EVERY_S old. True if they
+        were."""
         self._return_lost_blocks()
-        if self._sets < self.RENEW_SETS:
+        if time.monotonic() - self._born < self.RENEW_EVERY_S:
             return False
         self._ex.shutdown(wait=True)
         self._free_inference_slots()
@@ -648,7 +649,8 @@ class ParallelCollector:
     def _rebuild(self) -> None:
         """Replace a pool a dead worker has poisoned (every later submit or result
         on it raises BrokenProcessPool). Its surviving workers are killed first, so
-        nothing of the old pool can still be holding an inference slot."""
+        nothing of the old pool can still be holding an inference slot, the claim
+        lock or the block queue's lock; the new pool gets fresh ones."""
         from multiprocessing.connection import wait as _mpwait
         procs = list((getattr(self._ex, "_processes", None) or {}).values())
         try:
@@ -667,8 +669,22 @@ class ParallelCollector:
             alive = [s for s in alive if s not in gone]
         if not alive:
             self._free_inference_slots()
+            self._new_free_list()
         self._blocks_adrift = self._lease is not None
         self._ex = self._new_executor()
+
+    def _new_free_list(self) -> None:
+        """With no worker alive: a new free-list queue holding every block nobody
+        has. A worker killed inside the old queue's get() died holding its reader
+        lock, after which no worker could take a block from it again. Blocks under a
+        dead worker's pid are not put on it here: a blob that was delivered and is
+        not decoded yet may still name one (see _return_lost_blocks)."""
+        if self._lease is None:
+            return
+        self._pool_free = self._pool_ctx.Queue()
+        for bid in np.flatnonzero(self._lease == 0):
+            self._pool_free.put(int(bid))
+        self._lite = self._lite | {"pool_free": self._pool_free}
 
     def _submit(self, ref, chunk: list, seed: int):
         """One chunk onto the pool; the future remembers which pool it rode on, so a
@@ -760,7 +776,6 @@ class ParallelCollector:
                 raise
             except Exception as e:                     # noqa: BLE001 -- retry ANY chunk failure
                 failed.append((k, fut, chunk, seed, e))
-        self._sets += 1
         for k, blob in self._retry_chunks(failed):
             blobs[k] = blob
         for decoded in self._dec.map(lambda b: _decode(b, self._pool, self._lease), blobs):

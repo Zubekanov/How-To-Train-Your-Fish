@@ -387,3 +387,25 @@ def test_gpu_flag_without_cuda_exits_with_its_own_code(tmp_path):
                        timeout=300)
     assert r.returncode == NO_GPU_EXIT, r.stdout + r.stderr
     assert "CUDA is not available" in r.stdout and not os.listdir(tmp_path)
+
+
+def test_a_refused_second_trainer_leaves_the_stop_file_alone(tmp_path):
+    """The STOP next to a running trainer is that trainer's; a second start on the
+    directory is refused without touching it."""
+    import subprocess
+    import sys
+
+    from fishrl.train.locks import hold_lockfile
+    from fishrl.train.ownership import trainer_lock_path
+    held = hold_lockfile(trainer_lock_path(str(tmp_path)))
+    assert held is not None
+    stop = tmp_path / "STOP"
+    stop.write_text("")
+    try:
+        r = subprocess.run([sys.executable, "-m", "fishrl.train", "--iters", "1",
+                            "--ckpt-dir", str(tmp_path)], capture_output=True, text=True,
+                           timeout=300)
+        assert r.returncode == 1 and "trainer.lock is held" in r.stderr + r.stdout
+        assert stop.exists()
+    finally:
+        held.close()

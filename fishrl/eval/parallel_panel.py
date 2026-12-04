@@ -34,11 +34,11 @@ from concurrent.futures import ProcessPoolExecutor
 # curves but were played by earlier policies, so they say nothing about this file.
 # The stored best is judged the same way, on games it did not win its place with:
 # every panel has best.pt play as many anchor games again on seeds of their own (a
-# panel's seeds are fixed, so its own games would only reproduce the winning score),
-# and best.json pools those replays per anchor (`remeasured`). Its `best_score` is
-# the maximin of that pool, so the bar is the incumbent's measured strength, not the
-# luckiest of many ~100-game panels. best.pt rolls when a panel's score beats it by
-# more than two standard errors of the difference.
+# panel's seeds are fixed, so its own games would only reproduce the winning score).
+# Each replay is scored as a panel is, and `best_score` in best.json is the mean of
+# those scores (`replay_scores`), so the bar is the incumbent's measured strength,
+# not the luckiest of many ~100-game panels. best.pt rolls when a panel's score beats
+# it by more than two standard errors of the difference.
 # best.pt is a full, resume-able checkpoint (same schema as latest.pt); best.json
 # records the winning panel, `best_score` and the games behind it (`best_n`).
 BEST, BEST_META = "best.pt", "best.json"

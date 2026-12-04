@@ -1340,7 +1340,9 @@ entries underflow to exactly zero probability and entropy stays clean.
   games and 0.2% of the session's last 50,000 games have done so, the trainer saves
   and exits with code 3, which the launchers do not resume. A dead worker rebuilds
   the pool once and replays every chunk it took down; the rest of the old pool is
-  killed first, its inference slots are freed, and a pooled result block a worker
+  killed first, its inference slots are freed, the free list of pooled result
+  blocks is rebuilt on a new queue (a worker killed while reading the old one
+  leaves it locked), and a block a worker
   died holding goes back on the free list at the next moment nothing is in flight
   (each block records its borrower's pid until the trainer has it). A set of games
   that is not back after 15 minutes has its workers killed and counts as the
@@ -1367,7 +1369,7 @@ entries underflow to exactly zero probability and entropy stays clean.
   `--gns-every` iterations. `torch.compile` builds one graph per token width plus one
   each for a batch of 1 and a batch equal to the width, so a run has a handful of
   one-off 10-25 s pauses the first time each occurs. The collector's worker
-  processes are replaced every 8192 sets of games (about five hours) by building a
+  processes are replaced every five hours by building a
   new pool between a gather and the next submit, when nothing is in flight; the
   fresh workers rebuild the scenario pools, about 50 s for all 16. `ProcessPoolExecutor`'s own
   `max_tasks_per_child` is not used: on CPython 3.12 a retiring worker is replaced

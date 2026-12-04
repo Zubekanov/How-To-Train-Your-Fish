@@ -222,14 +222,6 @@ def main():
     # no trainer anywhere (observed 2026-08-06: launcher starts dashboard+panel
     # first, trainer lost the race). A real trainer holds the lock CONTINUOUSLY
     # for its whole life, so retrying cannot false-pass; it only rides out probes.
-    # A STOP that predates this process is not this session's to honour. Cleared
-    # before the lock is taken: the dashboard offers its stop button only while the
-    # lock is held, so a STOP that appears from here on is a request to this trainer.
-    try:
-        os.remove(os.path.join(args.ckpt_dir, "STOP"))
-        print("[stop] cleared a stale STOP from a previous session", flush=True)
-    except OSError:
-        pass
     _trainer_lock = None                                  # noqa: F841 -- held for process life
     for _ in range(12):
         _trainer_lock = hold_lockfile(ownership.trainer_lock_path(args.ckpt_dir))
@@ -239,6 +231,15 @@ def main():
     if _trainer_lock is None:
         raise SystemExit(f"[owner] refusing to train: another trainer is live on "
                          f"{args.ckpt_dir} (trainer.lock is held)")
+    # A STOP that predates this trainer is not its to honour. Cleared the moment the
+    # lock is held: the dashboard offers its stop button only while it is, so a STOP
+    # that appears from here on is a request to this trainer, and a trainer refused
+    # above has not touched the one meant for the trainer that holds the lock.
+    try:
+        os.remove(os.path.join(args.ckpt_dir, "STOP"))
+        print("[stop] cleared a stale STOP from a previous session", flush=True)
+    except OSError:
+        pass
 
     latest = ckpt.latest_path(args.ckpt_dir)
     have_ckpt = os.path.exists(latest)

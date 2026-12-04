@@ -302,19 +302,19 @@ def test_workers_are_replaced_between_sets_and_keep_their_number(monkeypatch):
     """Worker renewal is a whole new pool built while nothing is in flight, so the
     pool never runs short of workers and the next set plays as usual."""
     cfg, m, pc = _collector(monkeypatch)
-    monkeypatch.setattr(ParallelCollector, "RENEW_SETS", 2)
     try:
         specs = [{"kind": "self", "seed": 7}, {"kind": "self", "seed": 8}]
         pc.gather(pc.submit(m, specs, it=1), 2)
         first = pc._ex
-        assert pc.between_sets() is False            # one set so far
-        pc.gather(pc.submit(m, specs, it=2), 2)
+        assert pc.between_sets() is False            # not old enough
         old = set(first._processes)
+        monkeypatch.setattr(ParallelCollector, "RENEW_EVERY_S", 0.0)
         assert pc.between_sets() is True and pc._ex is not first
-        bufs = pc.gather(pc.submit(m, specs, it=3), 2)
+        monkeypatch.undo()
+        bufs = pc.gather(pc.submit(m, specs, it=2), 2)
         assert all(b.steps for b in bufs)
         assert len(pc._ex._processes) == 2 and not old & set(pc._ex._processes)
-        assert pc.between_sets() is False            # the count starts over
+        assert pc.between_sets() is False            # the new workers' clock starts over
     finally:
         pc.close()
 
@@ -370,6 +370,35 @@ def test_a_block_that_died_with_its_worker_returns_to_the_pool(monkeypatch):
         assert not pc._lease.any()
         bufs = pc.gather(pc.submit(m, specs + [{"kind": "self", "seed": 60}], it=2, per_game=True), 3)
         assert sorted(c["_blk"] for b in bufs for c in b.cols if "_blk" in c) == [0, 1, 2]
+    finally:
+        pc.close()
+
+
+@pytest.mark.skipif(not __import__("os").name == "posix", reason="POSIX shared memory only")
+def test_a_worker_killed_inside_the_free_list_does_not_take_the_pool_with_it(monkeypatch):
+    """A worker that dies inside the free list's get() holds the queue's reader lock
+    for good. The rebuilt pool gets a new queue with every free block on it."""
+    import time
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)
+    cfg = Config(**TINY, device="cpu", collect_workers=2, max_decisions=120, pool_frac=0.0, seed=0,
+                 shm_pool_blocks=3, shm_block_mb=16)
+    m = build_models(cfg)
+    pc = ParallelCollector(cfg, 2)
+    try:
+        specs = [{"kind": "self", "seed": 50 + i} for i in range(2)]
+        bufs = pc.gather(pc.submit(m, specs, it=1, per_game=True), 2)
+        for b in bufs:
+            pc.recycle(b.release())
+        dead = pc._pool_free
+        dead._rlock.acquire()                           # as that worker left it
+        pc._rebuild()
+        assert pc._pool_free is not dead
+        bufs = pc.gather(pc.submit(m, specs, it=2, per_game=True), 2)
+        ids = [c["_blk"] for b in bufs for c in b.cols if "_blk" in c]
+        assert len(ids) == 2 and len(set(ids)) == 2
+        for b in bufs:
+            pc.recycle(b.release())
+        assert not pc._lease.any()
     finally:
         pc.close()
 

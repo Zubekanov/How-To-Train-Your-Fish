@@ -141,8 +141,8 @@ before any work). A training session runs 1 main + 8 collectors, and each
 top. With Windows' small default system-managed pagefile, one such burst
 exhausted total system commit and a collector died mid-result — the trainer
 crashed (the relay handed the lineage back untouched). Defenses now in the
-code: workers recycle every 512 chunks (`max_tasks_per_child` — bounds the
-hour-scale allocator creep of long-lived workers), results ship zlib-packed
+code: the collector's workers are replaced by a new pool every five hours
+(bounds the hour-scale allocator creep of long-lived workers), results ship zlib-packed
 (~10× smaller pickles, so no more multi-hundred-MB spikes), and a failed
 chunk is retried once after 10 s instead of killing the session. If it ever
 recurs, set a fixed pagefile (e.g. 32 GB) in SystemPropertiesAdvanced →

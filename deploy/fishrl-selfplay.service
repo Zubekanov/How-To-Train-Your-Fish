@@ -18,6 +18,8 @@ Environment=NUMEXPR_NUM_THREADS=6
 ExecStart=/home/zubekanov/bin/fishrl-selfplay.sh
 Restart=always
 RestartSec=15
+# exit code 3: too many games raised in the workers; a restart would play into the same fault
+RestartPreventExitStatus=3
 # Allow time for an in-flight win-rate eval to finish + the graceful checkpoint write
 # before SIGKILL, so a stop/restart never loses the latest iteration.
 TimeoutStopSec=150

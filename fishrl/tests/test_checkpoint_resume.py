@@ -187,9 +187,8 @@ def test_a_collection_failure_leaves_a_checkpoint_to_resume(tmp_path, monkeypatc
 @slow
 def test_too_many_game_errors_end_the_session_with_the_count_saved(tmp_path, monkeypatch):
     """One game of every iteration raises in its worker: each is skipped and logged,
-    and past the threshold the trainer saves (the count rides in the checkpoint, so a
-    restart does not start counting from zero) and raises the error the launcher does
-    not resume."""
+    and past the limit the trainer saves, with the run's count in the checkpoint, and
+    raises the error the launchers do not resume."""
     from fishrl.train.pcollect import ParallelCollector
     from fishrl.train.train_loop import TooManyGameErrors
     latest = ckpt.latest_path(str(tmp_path))

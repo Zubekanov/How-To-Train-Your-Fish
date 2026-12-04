@@ -885,9 +885,10 @@ would only reproduce the winning score), and pools the result per anchor in `bes
 count, so the bar is the stored checkpoint's measured strength, which sharpens with every
 panel, and not the highest of many ~100-game panels. best.pt rolls when a panel's score
 beats `best_score` by more than two standard errors of the difference between the two
-rates. The replay doubles a panel's anchor games. A `best.json` written without `best_n`,
-or a `best.pt` that is missing, of another observation layout, or not the checkpoint
-`best.json` names (`it`), is superseded by the next panel.
+rates. The replay doubles a panel's anchor games. A `best.pt` that is not the checkpoint
+`best.json` names (`it`; a panel killed between its two writes) keeps its place and starts
+a pool of its own from that replay. A `best.json` written without `best_n`, or a `best.pt`
+that is missing or of another observation layout, is superseded by the next panel.
 
 ### 3.4 The harvest — why win-rates are "out of more than 100"
 
@@ -1324,10 +1325,10 @@ entries underflow to exactly zero probability and entropy stays clean.
 - **Failure handling**: an optimizer step whose gradient norm is not finite is
   dropped and logged (`[update] ... dropped`), so one bad minibatch cannot put NaN
   in the weights and the checkpoints after it. A game that raises in a worker comes
-  back empty with its traceback in the log (`[collect] game skipped`). Once more than
-  four games and 0.1% of all games have done so (the count rides in the checkpoint),
-  the trainer saves and exits with code 3, which the launcher does not resume. A dead
-  worker rebuilds
+  back empty with its traceback in the log (`[collect] game skipped`); the run's count
+  is in every checkpoint and stats.json report (`game_errors`). Once more than four
+  games and 0.2% of the session's last 50,000 games have done so, the trainer saves
+  and exits with code 3, which the launchers do not resume. A dead worker rebuilds
   the pool once and replays every chunk it took down. When the collector gives up
   (or the inference server is gone) the trainer saves the state at that iteration
   boundary and exits non-zero, and `deploy/fishrl-pc.sh` resumes it after 30 s

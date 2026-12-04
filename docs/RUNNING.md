@@ -173,7 +173,8 @@ trainer's exit code 3 (too many games raised in the workers). `FISHRL_PY` and
 `FISHRL_CKPT` override the interpreter (`~/.venv/bin/python`) and the lineage dir.
 
 A `Restart=always` systemd **system** service (`/etc/systemd/system/fishrl-selfplay.service`,
-running as the user via `User=`) drives this offline and auto-resumes on crash/reboot.
+running as the user via `User=`) drives this offline and auto-resumes on crash/reboot
+(not after the trainer's exit code 3).
 The unit files and launcher scripts are committed under [`deploy/`](../deploy/) (see its
 README for install paths and the stale `--user` unit to ignore). Windows is also
 supported — see [`deploy/WINDOWS.md`](../deploy/WINDOWS.md) for setup, `--reserve-cores`,

@@ -283,9 +283,10 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
     games on seeds shifted by `shift`, and returns {"it": its iteration, "fresh":
     {anchor: [wins, games]}}, or None when best.pt cannot be played. Each replay is
     pooled into best.json's `remeasured`, and the stored `best_score` / `best_n`
-    become the maximin of that pool. When best.pt is missing, unplayable or not the
-    checkpoint best.json describes, there is nothing to hold the panel against and
-    it becomes the best.
+    become the maximin of that pool. A best.pt that is not the checkpoint best.json
+    describes (`it`) starts a pool of its own from this replay. When best.pt is
+    missing or unplayable there is nothing to hold the panel against and it becomes
+    the best.
 
     Saves the in-memory `payload` (the checkpoint we just evaluated) rather than re-reading
     latest.pt -- the trainer overwrites latest.pt every ~15 min and a panel takes minutes, so
@@ -313,9 +314,11 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
         k = int(prev.get("replays", 0)) + 1
         again = (replay(best_path, {a: wn[1] for a, wn in r["fresh"].items()},
                         k * REPLAY_SEED_STRIDE) if os.path.exists(best_path) else None)
-        if again is None or again["it"] != prev.get("it"):
+        if again is None:
             prev = None
         else:
+            if again["it"] != prev.get("it"):
+                prev = {"it": again["it"], "best_metric": prev.get("best_metric")}
             pool = prev.get("remeasured") or {}
             for a, (w, g) in again["fresh"].items():
                 e = pool.setdefault(a, [0, 0])
@@ -330,7 +333,7 @@ def _maybe_save_best(ckpt_dir: str, payload: dict, r: dict, replay=None) -> bool
         return False
 
     # best.json first: if the panel dies between the two writes, the next one finds
-    # a best.pt that is not the checkpoint best.json describes and starts over
+    # a best.pt that is not the checkpoint best.json describes and re-measures it
     _write_meta(meta_path, {**r, "best_score": score, "best_low_anchor": low_anchor,
                             "best_n": n, "remeasured": {}, "replays": 0,
                             "best_metric": "maximin-scripted-anchors-fresh"})

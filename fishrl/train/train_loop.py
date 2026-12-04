@@ -8,6 +8,7 @@ attacker / heuristic anchors.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import json
 import math
@@ -151,6 +152,7 @@ class TooManyGameErrors(RuntimeError):
 
 
 GAME_ERRORS_EXIT = 3
+GAME_ERROR_WINDOW = 50_000     # games; the session ends above 1 skipped game in 500 of them
 
 
 def train(cfg: Config, models: Models | None = None, log=print,
@@ -298,6 +300,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     run_start = last_report = last_ckpt = time.perf_counter()
     report_n = 0                 # status reports emitted this run (league_every phase)
     game_errors = 0              # games a worker returned empty after an exception
+    recent_errors = collections.deque()   # games_done at each one, this session's window
     saved_done = -1              # iteration count of the newest save
     roll_pending = False         # resumed from a report-time save, anchor not yet rolled
 
@@ -513,6 +516,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 # cumulative games over the run: sum(report games) must equal the last
                 # row's games_done (fishrl.eval.coverage checks this) -- no window dropped
                 "games_done": games_done,
+                "game_errors": game_errors,
                 **({"partial": True} if not roll else {}),   # shutdown flush, not cadence
                 # Which machine trained this window: after a relay handoff the merged
                 # stats interleave hosts, and per-device throughput (the dashboard's
@@ -938,14 +942,18 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 fails = pcol.pop_failures()
                 for fail in fails:
                     game_errors += 1
+                    recent_errors.append(games_done)
                     log(f"[collect] game skipped at it={done}: {fail['spec']} raised\n"
                         f"{fail['error']}")
-                if fails and game_errors > max(4, games_done // 1000):
+                while recent_errors and recent_errors[0] <= games_done - GAME_ERROR_WINDOW:
+                    recent_errors.popleft()
+                span = min(games_done, GAME_ERROR_WINDOW)
+                if fails and len(recent_errors) > max(4, span // 500):
                     _flush_ticks()
-                    _checkpoint()                        # carries the count to a later resume
+                    _checkpoint()
                     raise TooManyGameErrors(
-                        f"{game_errors} games raised in {games_done} played; see the "
-                        f"[collect] tracebacks above")
+                        f"{len(recent_errors)} games raised in the last {span} played "
+                        f"({game_errors} over the run); see the [collect] tracebacks above")
             else:
                 specs, metas = _pspecs(done)
                 bufs = [play_spec(sp, m.actor, mt[1], max_decisions=cfg.max_decisions,

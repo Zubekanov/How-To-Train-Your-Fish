@@ -173,7 +173,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
     params_a = [p for p in actor.parameters() if p.requires_grad]
     probe = cfg.gns_every > 0 and it % cfg.gns_every == 0
     g_sum = g_sq = None
-    g_n = 0
+    g_n = g_rows = 0
     acc_a = None
     n_a = 0
     dropped = 0                          # optimizer steps skipped for a non-finite gradient
@@ -212,6 +212,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
                 sq = flat.dot(flat)
                 g_sq = sq if g_sq is None else g_sq + sq
                 g_n += 1
+                g_rows += n_mb
             st = torch.cat([st, gn.reshape(1)])
             acc_a = st if acc_a is None else acc_a + st
             n_a += 1
@@ -315,7 +316,7 @@ def ppo_update(batch, actor, critic, opt_actor, opt_critic, cfg, ent_coef: float
            "gns_tr_sigma": float("nan"), "gns_g2": float("nan"), "gns_b": float("nan")}
     if g_n >= 2 and Ma > cfg.minibatch:
         e_gb2, gB2 = v[9], v[10]
-        b_mb = Ma / g_n                                   # mean epoch-0 minibatch size
+        b_mb = g_rows / g_n                               # mean probed minibatch size
         tr_sigma = (e_gb2 - gB2) / (1.0 / b_mb - 1.0 / Ma)
         g2 = gB2 - tr_sigma / Ma
         out.update(gns_tr_sigma=tr_sigma, gns_g2=g2,

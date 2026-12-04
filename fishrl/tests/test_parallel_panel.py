@@ -150,8 +150,7 @@ def test_the_stored_best_is_judged_on_its_replays(tmp_path):
 
 
 def test_a_best_that_cannot_be_replayed_is_replaced(tmp_path):
-    # best.pt gone, unplayable, or not the checkpoint best.json describes (a panel
-    # killed between its two writes): nothing to hold the new panel against.
+    # best.pt gone or unplayable: nothing to hold the new panel against.
     import torch
     d = str(tmp_path)
     bpt = os.path.join(d, BEST)
@@ -160,11 +159,34 @@ def test_a_best_that_cannot_be_replayed_is_replaced(tmp_path):
     assert _maybe_save_best(d, {"tag": "a"}, row(7), lambda *a: None) is True
     assert _maybe_save_best(d, {"tag": "b"}, low(8), lambda *a: None) is True
     assert torch.load(bpt, weights_only=False)["tag"] == "b"
-    other = lambda path, counts, shift: {"it": 3, "fresh": {k: [n, n] for k, n in counts.items()}}  # noqa: E731
-    assert _maybe_save_best(d, {"tag": "c"}, low(9), other) is True
     os.remove(bpt)
-    assert _maybe_save_best(d, {"tag": "d"}, low(10), other) is True
+    strong = lambda path, counts, shift: {"it": 8, "fresh": {k: [n, n] for k, n in counts.items()}}  # noqa: E731
+    assert _maybe_save_best(d, {"tag": "d"}, low(10), strong) is True
     assert json.load(open(os.path.join(d, BEST_META)))["it"] == 10
+
+
+def test_a_best_the_meta_does_not_describe_keeps_its_place_on_its_replay(tmp_path):
+    # A panel killed between its two writes leaves best.json naming a checkpoint
+    # best.pt is not. The file that is there is measured and stays until beaten.
+    import torch
+    d = str(tmp_path)
+    bpt, bjson = os.path.join(d, BEST), os.path.join(d, BEST_META)
+    row = lambda wins, it: {**_row(heuristic=160, heuristic13=wins), "it": it}   # noqa: E731
+    assert _maybe_save_best(d, {"tag": "a"}, row(60, 7)) is True
+    meta = json.load(open(bjson))
+    with open(bjson, "w") as f:
+        json.dump({**meta, "it": 9, "replays": 2}, f)
+
+    def replay(path, counts, shift):
+        return {"it": 7, "fresh": {k: [(3 * n) // 5, n] for k, n in counts.items()}}
+
+    assert _maybe_save_best(d, {"tag": "b"}, row(40, 10), replay) is False
+    meta = json.load(open(bjson))
+    assert meta["it"] == 7 and meta["best_score"] == 0.60 and meta["best_n"] == 200
+    assert meta["remeasured"]["heuristic13"] == [120, 200] and meta["replays"] == 3
+    assert torch.load(bpt, weights_only=False)["tag"] == "a"
+    assert _maybe_save_best(d, {"tag": "c"}, row(150, 11), replay) is True
+    assert torch.load(bpt, weights_only=False)["tag"] == "c"
 
 
 def test_maybe_save_best_reseeds_over_a_meta_without_game_counts(tmp_path):

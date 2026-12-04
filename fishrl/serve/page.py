@@ -55,7 +55,7 @@ svg text{font-family:inherit;font-size:11px;fill:var(--dim)}
   <span id="actions"></span>
 </header>
 <main>
-  <div class="panel"><h3>win-rates vs iteration (5000-it running mean; dots = raw evals)</h3>
+  <div class="panel"><h3>win-rates vs iteration (5000-it pooled over games; dots = raw evals)</h3>
     <svg id="wr" viewBox="0 0 600 260"></svg><div class="legend" id="wrL"></div></div>
   <div class="panel"><h3>system utilization % (250-it running mean; dots = raw ticks)</h3>
     <svg id="sys" viewBox="0 0 600 260"></svg><div class="legend" id="sysL"></div></div>
@@ -176,19 +176,31 @@ function fmt(v){
 }
 
 // ── panels ───────────────────────────────────────────────────────────────────
-function smooth(pts, win){
+function smooth(pts, win, wts){
   // centered running mean over an iteration window (partial windows at the
   // edges). Two-pointer sliding window -- pts arrive sorted by iteration, so
-  // this stays O(n) even for the ~2000-point tick series.
+  // this stays O(n) even for the ~2000-point tick series. With `wts` (games
+  // behind each point) it is the POOLED rate sum(w*v)/sum(w): an eval over
+  // harvest+top-up (~1k games) outweighs a 30-game panel instead of tying it.
   const out = new Array(pts.length);
-  let lo = 0, hi = 0, sum = 0;
+  const w = i => wts ? wts[i] : 1;
+  let lo = 0, hi = 0, sum = 0, wsum = 0;
   for (let i=0;i<pts.length;i++){
     const a = pts[i][0] - win/2, b = pts[i][0] + win/2;
-    while (hi < pts.length && pts[hi][0] <= b){ sum += pts[hi][1]; hi++; }
-    while (pts[lo][0] < a){ sum -= pts[lo][1]; lo++; }
-    out[i] = [pts[i][0], sum/(hi-lo)];
+    while (hi < pts.length && pts[hi][0] <= b){ sum += w(hi)*pts[hi][1]; wsum += w(hi); hi++; }
+    while (pts[lo][0] < a){ sum -= w(lo)*pts[lo][1]; wsum -= w(lo); lo++; }
+    out[i] = [pts[i][0], wsum > 0 ? sum/wsum : pts[i][1]];
   }
   return out;
+}
+
+function evalN(r, k){
+  // games behind one eval row's anchor estimate (harvested + top-up; frozen
+  // carries its own decided count; legacy rows fall back to the panel n)
+  if (k === "frozen") return r.frozen_n || r.n || 1;
+  if (k === "seat_p1_wr") return r.seat_diag_n || 1;
+  const an = r.anchor_n && r.anchor_n[k];
+  return an ? (an.train||0) + (an.topup||0) || 1 : (r.n || 1);
 }
 
 function render(){
@@ -196,10 +208,11 @@ function render(){
   const ev = rows("evals"), rp = rows("reports"), tk = rows("ticks");
   const wrSeries = [];
   for (const [k,c] of Object.entries(WR)){
-    const raw = ev.filter(r=>r[k]!=null).map(r=>[r.it, r[k]]);
+    const src = ev.filter(r=>r[k]!=null);
+    const raw = src.map(r=>[r.it, r[k]]);
     if (!raw.length) continue;
     wrSeries.push({name:"", color:c, dots:true, pts:raw});      // faint raw points
-    wrSeries.push({name:k, color:c, pts:smooth(raw, WR_SMOOTH),
+    wrSeries.push({name:k, color:c, pts:smooth(raw, WR_SMOOTH, src.map(r=>evalN(r, k))),
       stars: k==="heuristic" ? ev.filter(r=>r.new_best&&r[k]!=null).map(r=>[r.it,r[k]]) : []});
   }
   chart($("wr"), $("wrL"), wrSeries, {y0:0, y1:1, hline:0.5, yStep:0.05});

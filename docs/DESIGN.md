@@ -289,7 +289,7 @@ Win-rates are tracked as an EMA over decided games (`wr_ema=0.1`, prior 0.5).
 | `heuristic_1_2` | testbench line frozen at release, plays deckout — pool and panel yardstick |
 | `heuristic_1_3` | testbench mainline (evaluator off) — pool and panel yardstick, and the scripted seat of every scenario |
 | `heuristic_1_3_1` | islandless: never plays an Island, wins by decking — pool and panel yardstick |
-| `heuristic_1_3_2` | v1.3.1, which also plays its Islands once they cannot let opposing fish win: against an opponent seen discarding an Island, or with four to eight library cards left — pool and panel yardstick |
+| `heuristic_1_3_2` | v1.3.1, which also plays its Islands once they cannot let opposing fish win: against an opponent seen discarding an Island, or with four to eight library cards left. Once both players control an Island it plays combat until the last eight draws (v1.4's game above twenty library cards, v1.3's below) — pool and panel yardstick |
 | `heuristic_1_4` | v1.3 with decision trees distilled from v3's best.pt, and v1.3.1-style control against an islandless opponent — pool and panel yardstick |
 
 Every engine profile (`engine._HEURISTIC_PROFILES`) is a league anchor: `pfsp.HEURISTIC_KINDS`
@@ -308,15 +308,22 @@ largest paired 95% margin is 0.9 points:
 | v1.2 | 78.9 | 68.9 | - | 32.4 | 11.5 | 11.5 | 22.4 | 37.6 |
 | v1.3 | 85.0 | 79.9 | 67.6 | - | 17.9 | 17.9 | 31.5 | 50.0 |
 | v1.3.1 | 97.0 | 94.5 | 88.5 | 82.0 | - | 37.0 | 34.5 | 72.2 |
-| v1.3.2 | 97.0 | 94.5 | 88.5 | 82.1 | 63.0 | - | 36.8 | 77.0 |
-| v1.4 | 92.2 | 87.5 | 77.6 | 68.5 | 65.5 | 63.2 | - | 75.7 |
+| v1.3.2 | 97.0 | 94.5 | 88.5 | 82.1 | 63.0 | - | 37.2 | 77.0 |
+| v1.4 | 92.2 | 87.5 | 77.6 | 68.5 | 65.5 | 62.8 | - | 75.7 |
 
 v1.4 beats every other profile head to head; the two islandless bots do more damage to the
 older ones than v1.4 does but lose to it, and v1.3.2 has the highest mean. v1.3.2 matches
 v1.3.1 against v1.0 to v1.3 (on fresh seeds the paired difference is within 0.07 points
-either way) and gains two points on it against v1.4. With `--islands` (both seats start
-with an Island) v1.4 keeps its edge over v1.3 (67.7%); v1.3.1 and v1.3.2 have no combat play
-of their own and lose almost every game from that start (0.1% and 0.2%).
+either way) and gains nearly three points on it against v1.4. With `--islands` (both seats
+start with an Island) v1.4 keeps its edge over v1.3 (67.7%) and v1.3.2 plays combat and wins
+63.5%; v1.3.1 has no combat play and loses almost every game from that start (0.1%).
+
+v1.3.2's Island rules were measured against scripted opponents built to exploit them (4,000
+games each, v1.3.1 on the same seeds). Against opponents that play v1.3.1 until v1.3.2 controls
+an Island and then attack, it wins 65% where the attack is v1.3's and 51% where it is
+v1.4's; v1.3.1, which never opens, wins 50%. Against opponents that hold their Islands and
+never show the discard tell it wins 88 to 92% and v1.3.1 90 to 95%: opening at all costs
+two to four points there.
 
 v3's `best.pt` (iteration 196,263) against each profile, 4,000 games per bot on fresh seeds,
 network in seat p1 and sampling its actions as the eval panel does, played with the v3 code
@@ -335,7 +342,8 @@ costs about 2 ms per decision on one CPU thread (150 to 190 decisions and 0.3 s 
 against the bots' 3 to 10 ms per game.
 
 A bot's own thinking is a small part of a game: 3 to 10 ms per game (v1.0 3.0, v1.1 5.4,
-v1.2 6.6, v1.3 8.5, v1.3.1 3.7, v1.3.2 5.7, v1.4 9.3) against 16 to 42 ms of engine time. In
+v1.2 6.6, v1.3 8.5, v1.3.1 3.7, v1.3.2 6.6, v1.4 9.3; v1.3.2 takes about 14 ms in games that are combat
+throughout) against 16 to 42 ms of engine time. In
 the collector the learner's network dominates (about 2.4 ms per learner decision on one CPU
 thread against any of them), so what a pool game costs is its length: the islandless bots
 do not attack and win on the library, and games against them run to about 45 turns against

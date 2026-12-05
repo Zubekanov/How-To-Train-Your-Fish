@@ -32,7 +32,8 @@ _OPENING_HAND = 7
 # long-standing opponent/eval anchor); "heuristic_1_1" and "heuristic_1_2" are
 # testbench lines frozen at their releases; "heuristic_1_3" is the testbench
 # mainline (evaluator off). "heuristic_1_3_1" and "heuristic_1_3_2" are the
-# islandless lines (deckout control; v1.3.2 plays Islands once they are safe) and
+# islandless lines (deckout control; v1.3.2 plays Islands once they are safe,
+# and combat once both players control one) and
 # "heuristic_1_4" is v1.3 with distilled decision trees. Each is exposed as a
 # SEPARATE profile so it can join the PFSP pool without moving the training
 # baseline.

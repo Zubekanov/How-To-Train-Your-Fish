@@ -29,7 +29,7 @@ The bots, as committed on 2026-12-05 (`engine._HEURISTIC_PROFILES`):
 | `heuristic_1_2` | `ai_v1_2.py` | frozen testbench line, plays deckout |
 | `heuristic_1_3` | `ai_v1_3.py` | testbench mainline, combat with rollouts |
 | `heuristic_1_3_1` | `ai_v1_3_1.py` | islandless: never plays an Island, wins by decking |
-| `heuristic_1_3_2` | `ai_v1_3_2.py` | islandless unless opening an Island pays |
+| `heuristic_1_3_2` | `ai_v1_3_2.py` | islandless unless opening an Island pays; combat once both players control one |
 | `heuristic_1_4` | `ai_v1_4.py` | v1.3 with trees distilled from v3's best.pt |
 
 These versions are frozen for the purpose of this target. A bot added later joins the
@@ -45,11 +45,11 @@ training in the lineage. Against each bot, 4,000 games, network in seat p1
 
 | | v1.0 | v1.1 | v1.2 | v1.3 | v1.3.1 | v1.3.2 | v1.4 |
 |---|---|---|---|---|---|---|---|
-| v3 best.pt, % | 92.8 | 88.7 | 82.2 | 75.9 | 39.8 | 50.4 | 63.9 |
-| Gap to 95, points | 2.2 | 6.3 | 12.8 | 19.1 | 55.2 | 44.6 | 31.1 |
+| v3 best.pt, % | 92.8 | 88.7 | 82.2 | 75.9 | 39.8 | 38.8 | 63.9 |
+| Gap to 95, points | 2.2 | 6.3 | 12.8 | 19.1 | 55.2 | 56.2 | 31.1 |
 
 The bots against each other (10,000 paired games each, `fishrl.eval.heuristic_duel`):
-v1.4 beats v1.3 68.5%, v1.3.2 66.8% and v1.3.1 65.5%; v1.3.1 beats v1.3 82.0%.
+v1.4 beats v1.3 68.5%, v1.3.1 65.5% and v1.3.2 62.8%; v1.3.1 beats v1.3 82.0%.
 
 So the target asks for a far stronger agent than any we have trained, from scratch,
 in 48 million games (slightly fewer than v3 alone and far fewer than its lineage),

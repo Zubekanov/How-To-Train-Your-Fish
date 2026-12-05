@@ -55,6 +55,12 @@ class IslandlessV132Decisions(unittest.TestCase):
         g.log.append(f"{g.players['p1'].name} casts Predict.")
         self.assertEqual(bot._choose_action(g, "p1"), ("pass",))
 
+    def test_a_discard_is_no_tell_when_both_seats_share_a_name(self):
+        self.move("Island", "hand", "p1")
+        self.g.players["p1"].name = self.g.players["p2"].name
+        self.opponent_discards("Island")
+        self.assertEqual(bot._choose_action(self.g, "p1"), ("pass",))
+
     def test_tell_ignored_while_opponent_has_island_or_fish(self):
         self.move("Island", "hand", "p1")
         self.opponent_discards("Island")

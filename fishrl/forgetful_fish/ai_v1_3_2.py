@@ -20,8 +20,11 @@ def _island_discards(g, player):
 
     Discards are face up, so this is public. Reads the log since the last call;
     a discard's cards are the graveyard's tail while nothing after it in the log
-    has touched the graveyard, and are skipped otherwise.
+    has touched the graveyard, and are skipped otherwise. The log names players,
+    so two seats with one name leave no way to tell whose discard a line is.
     """
+    if g.players[player].name == g.players[E._OTHER[player]].name:
+        return 0
     memo = g.__dict__.setdefault("_v132_island_discards", {})
     start, count = memo.get(player, (0, 0))
     log = g.log

@@ -464,9 +464,24 @@ def _task(args):
         return {"bot": bot, "seed": seed, "seat": seat, "error": repr(exc)}
 
 
+def wilson(wins: int, n: int, z: float = 1.96) -> tuple:
+    """Wilson score interval. The paired interval collapses to zero width when every
+    pair scores the same (all wins gives [100%, 100%] from any n); the Wilson interval
+    does not (40/40 gives a lower end of 91.2%). The summary quotes the lower of the
+    two lower ends."""
+    if n == 0:
+        return float("nan"), float("nan")
+    p = wins / n
+    d = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / d
+    half = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return mid - half, mid + half
+
+
 def summarise(records: list) -> str:
-    """Per-bot report: win rate with its paired 95% interval, endings, seats, and every
-    study limit that touched a game."""
+    """Per-bot report: win rate with its lower 95% bound, endings, seats, how many games
+    the search had to play beyond choosing a whole-game heuristic, and every study
+    limit that touched a game."""
     lines = []
     by_bot = defaultdict(list)
     for r in records:
@@ -486,15 +501,19 @@ def summarise(records: list) -> str:
         scores = [sum(v) / len(v) for v in pairs.values()]
         margin = 1.96 * stdev(scores) / sqrt(len(scores)) if len(scores) > 1 else float("nan")
         rate = wins / n
-        lines.append(f"{bot}: {wins}/{n} ({rate:.2%}), paired 95% interval "
-                     f"[{rate - margin:.2%}, {rate + margin:.2%}]")
+        lo, hi = wilson(wins, n)
+        lines.append(f"{bot}: {wins}/{n} ({rate:.2%}), lower 95% bound "
+                     f"{min(rate - margin, lo):.2%} (paired [{rate - margin:.2%}, "
+                     f"{rate + margin:.2%}], Wilson [{lo:.2%}, {hi:.2%}])")
         ends = Counter((r["won"], r["life_total"]) for r in ok)
         lines.append(f"  wins on life/library {ends[True, True]}/{ends[True, False]}; "
                      f"losses on life/library {ends[False, True]}/{ends[False, False]}")
         pd = Counter((r["first"], r["won"]) for r in ok)
         lines.append(f"  on the play {pd[True, True]}-{pd[True, False]}, "
                      f"on the draw {pd[False, True]}-{pd[False, False]}")
-        lines.append(f"  committed: {dict(Counter(r['committed'] for r in ok))}")
+        lines.append(f"  committed: {dict(Counter(r['committed'] for r in ok))}; won by the "
+                     f"whole-game choice alone {sum(r['searched_decisions'] == 0 for r in ok)}, "
+                     f"most decisions searched {max(r['searched_decisions'] for r in ok)}")
         lines.append(f"  diverged {sum(r['diverged'] for r in ok)}, budget exhausted "
                      f"{sum(r['budget_exhausted'] for r in ok)}, capped compounds "
                      f"{sum(r['capped'] for r in ok)}, rollout errors "

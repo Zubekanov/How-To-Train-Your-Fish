@@ -70,3 +70,13 @@ def test_the_search_runs_when_no_whole_game_heuristic_wins():
             assert rec["rollouts"] <= cfg["budget"] + 1
             return
     raise AssertionError("v1.0 beat v1.4 from the start on thirty seeds")
+
+
+def test_a_perfect_score_keeps_a_real_lower_bound():
+    lo, hi = C.wilson(40, 40)
+    assert 0.91 < lo < 0.92 and hi == 1.0
+    recs = [{"bot": "heuristic", "seed": s, "seat": seat, "won": True, "life_total": True,
+             "first": seat == "p1", "committed": "heuristic", "searched_decisions": 0,
+             "diverged": False, "budget_exhausted": False, "capped": 0, "rollout_errors": 0,
+             "truncated": False, "seconds": 0.1} for s in range(20) for seat in ("p1", "p2")]
+    assert "lower 95% bound 91.24%" in C.summarise(recs)

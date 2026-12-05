@@ -1402,8 +1402,8 @@ entries underflow to exactly zero probability and entropy stays clean.
   scenario weights, scenario self-play 0.6, scenario boost 0.5) with consistency 2
   (v3's 25 was tuned on a trained critic). The LR decays by cosine over 1.5M
   iterations and entropy anneals to 0.008 over 1.46M by iteration count: about 48
-  million games at 32 per iteration, two weeks on the rented machine; both lengths
-  are re-sized from the first hour's measured rate (iterations per hour x 24 x 14).
+  million games at 32 per iteration, the run's game budget (GOAL.md); both lengths
+  are re-sized to 48 million games at the rented machine's games per iteration.
   The past-self ring takes a snapshot every report until full, then every eighth;
   the report counter is saved in the checkpoint, so a resume keeps the cadence.
 - **Scenario grading**: a terminator grades the lesson against the scripted seat. A

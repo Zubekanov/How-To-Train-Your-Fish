@@ -7,8 +7,14 @@ wins.
 
 ## 1. The target
 
-One fresh run, from randomly initialised networks, on a rented GPU for two weeks,
-ending with an agent that wins at least 95% of games against **every** heuristic bot.
+One fresh run, from randomly initialised networks, within a budget of 48 million
+training games, ending with an agent that wins at least 95% of games against **every**
+heuristic bot.
+
+The budget is in games, not time. The run goes on whichever rented machine has the
+lowest measured cost per game, among offers available for the whole run with margin
+to spare; a slower, cheaper machine is preferred to a faster one, whatever the wall
+time.
 
 "At least 95%" means the lower end of the 95% confidence interval is at or above 95%,
 measured by the protocol in section 4. A point estimate of 95.3% with a margin of 0.4
@@ -46,9 +52,8 @@ The bots against each other (10,000 paired games each, `fishrl.eval.heuristic_du
 v1.4 beats v1.3 68.5%, v1.3.2 66.8% and v1.3.1 65.5%; v1.3.1 beats v1.3 82.0%.
 
 So the target asks for a far stronger agent than any we have trained, from scratch,
-in about 48 million games (the current two-week sizing, slightly fewer than v3 alone
-and far fewer than its lineage), against bots that include two v3 never beat. The islandless
-bots are the largest gap: every game against v1.3.1 ends on the library, a line v3 met
+in 48 million games (slightly fewer than v3 alone and far fewer than its lineage),
+against bots that include two v3 never beat. The islandless bots are the largest gap: every game against v1.3.1 ends on the library, a line v3 met
 only through v1.2.
 
 The v4 calibration run (2,000 iterations at actor LR 3e-4, 2026-12-04) reached 57%
@@ -104,7 +109,7 @@ are comparable across the run and separate from the final band.
 
 ## 5. Gates before launch
 
-The two weeks start only when all of these hold:
+The run starts only when all of these hold:
 
 1. **Ceiling study** (`fishrl.eval.ceiling`, see RUNNING.md). For each bot, a
    clairvoyant search player plays 1,000 seed pairs (2,000 games) on the study's own
@@ -144,9 +149,12 @@ The two weeks start only when all of these hold:
    launch commit, shows learning against the bots, healthy KL, clip fraction and
    entropy, and a game-error rate of zero. Its curve sets the expected trajectory used
    by the tripwires in section 6.
-5. **Throughput on the rented machine.** The first hour's measured rate re-sizes the LR
-   decay and entropy schedules to two weeks (`deploy/train-v4.args` is sized for about
-   48 million games at 32 per iteration), and the machine flags match its cores.
+5. **Machine chosen on measured cost per game.** The best two or three candidates each
+   run an hour of training; the cheapest measured cost per game wins, provided its
+   offer outlasts the projected run by at least 15% and it has the memory the run
+   needs. The LR decay and entropy schedules are then set to 48 million games at that
+   machine's games per iteration (`deploy/train-v4.args` is sized for 32), and the
+   machine flags match its cores.
 6. **Eval harness checked.** A bot against itself scores 50% within its margin, and the
    duel numbers in section 2 reproduce.
 
@@ -161,7 +169,7 @@ The two weeks start only when all of these hold:
     the calibrated range;
   - win rate against any bot falling by more than its margin across two consecutive
     evals after it had risen;
-  - progress behind the calibrated trajectory at the day-2 and day-5 checkpoints, by an
+  - progress behind the calibrated trajectory at 7 million and 17 million games, by an
     amount fixed from the calibration before launch.
 - **Checkpoints** are kept so that a decision at a tripwire can resume, branch or stop
   without losing the run.
@@ -183,11 +191,11 @@ The two weeks start only when all of these hold:
 
 - **The ceiling is below 95%** against some bot. The gate in section 5 exists for this.
 - **Sample efficiency.** The v1-v3 lineage needed about 1,350 hours to reach 75.9%
-  against v1.3; the target asks for 95% against every bot from scratch in two weeks on
-  a machine three to five times faster than the training PC. v4's changes (card tokens, transformer, pointer head,
+  against v1.3; the target asks for 95% against every bot from scratch in 48 million
+  games, fewer than v3 alone used. v4's changes (card tokens, transformer, pointer head,
   opponent-turn windows, the league with every bot in it) are the bet that this is
-  possible. The calibration run and the day-2 and day-5 checks are where the bet is
-  tested early.
+  possible. The calibration run and the checks at 7 million and 17 million games are
+  where the bet is tested early.
 - **Islandless play.** Two bots win by decking out with no combat at all, the line v3
   was weakest against. The agent must learn deckout control and the anti-islandless
   response from league games against them.

@@ -126,8 +126,16 @@ The two weeks start only when all of these hold:
      is a win found in a clone that the real game did not reproduce; it breaks the
      study's premise and is fixed first.
 
-   The study is built (2026-12-05) and has not been run. A pilot of 20 seed pairs per
-   bot sizes the full study before it is launched.
+   **Result (2026-12-05, commit 1e44de8, seeds 900,000,000-900,000,999, depth 1, all
+   seven heuristics in the portfolio):** 2,000 of 2,000 games won against every bot,
+   lower 95% bound 99.81% (Wilson; the paired interval has zero width on a perfect
+   score). Zero game errors, divergences, exhausted budgets, capped decisions, rollout
+   errors and truncations. The gate passes for every bot. Most games needed no search:
+   choosing, with hindsight, which heuristic plays the whole game won 1,681 (v1.4) to
+   2,000 (v1.0, v1.1) of them, and the deepest search covered 23 decisions (against
+   v1.4). So the study shows that a winning line exists in every seed sampled; it
+   says nothing about how hard those lines are to find without seeing the hidden
+   cards. 14,000 games took 48 CPU-minutes.
 2. **Limits register reviewed.** Every row of the register in DESIGN.md has been
    re-read against the code, and no open "fix before launch" item remains. The one open
    design decision at the time of writing is in section 7.

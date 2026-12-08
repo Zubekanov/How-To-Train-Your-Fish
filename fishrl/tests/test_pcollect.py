@@ -28,9 +28,9 @@ def _run(workers: int, affinity: str = "") -> dict:
     league = next((line for line in reversed(lines) if line.startswith("[league")), "")
     out = {"games": int(re.search(r"games=(\d+)", status).group(1)),
            "T": int(re.search(r"T=(\d+)", status).group(1)),
-           # member NAMES only (a set: the summary is sorted by EMA win-rate,
+           # member NAMES only (a set: the table is sorted by window win rate,
            # which legitimately differs run-to-run with game outcomes)
-           "members": frozenset(re.findall(r"([\w@.]+)=\d\.\d\d\(", league))}
+           "members": frozenset(re.findall(r"([\w@.]+)=(?:\d\.\d\d|nan)\(", league))}
     m = re.search(r"games=(\d+) trained", league)
     out["league_games"] = int(m.group(1)) if m else 0
     return out

@@ -27,17 +27,10 @@ def clean(check: str) -> dict:
 
 @pytest.mark.parametrize("check", ["returns", "seat_swap", "progress", "config",
                                    pytest.param("resume", marks=slow),
+                                   pytest.param("telemetry", marks=slow),
                                    pytest.param("soak", marks=slow)])
 def test_check_is_clean(check):
     assert not clean(check)["findings"]
-
-
-@slow
-def test_report_rows_are_what_the_games_give():
-    # the [league] line prints each member's moving-average win rate beside its
-    # cumulative game count: reported, and the one thing the clean run reports
-    assert {k for k in clean("telemetry")["findings"]} <= {
-        "[league] line: the win rate beside (n) is not the rate over those n games"}
 
 
 def test_aliasing_is_clean_within_the_library_view():

@@ -538,6 +538,9 @@ def _expected_row(window: list, games_before: int) -> dict:
         "opp_scenario": _ratio(len(scen), n),
         "scenario_mix": {k: sum(1 for g in scen if g["name"] == k) / n
                          for k in sorted({g["name"] for g in scen})},
+        "league_wr_win": {k: [sum(1 for g in decided(pool) if g["member"] == k and g["winner"] == g["lseat"]),
+                              sum(1 for g in decided(pool) if g["member"] == k)]
+                          for k in sorted({g["member"] for g in decided(pool)})},
         "scenario_wr_win": {k: [sum(1 for g in decided(scen) if g["name"] == k and g["winner"] == "p1"),
                                 sum(1 for g in decided(scen) if g["name"] == k)]
                             for k in sorted({g["name"] for g in decided(scen)})},
@@ -612,7 +615,6 @@ def check_telemetry(games: int, seed: int) -> dict:
         if sum(r["games"] for r in rows) != sum(len(it["games"]) for it in rec.iters):
             findings["report rows: their games do not add up to the games played"] += 1
         prev = 0
-        tally: dict = {}                                 # league member -> [learner wins, decided games]
         for i, row in enumerate(rows):
             window = rec.iters[prev:row["it"]]
             before = sum(len(it["games"]) for it in rec.iters[:prev])
@@ -639,22 +641,14 @@ def check_telemetry(games: int, seed: int) -> dict:
                 w, g = want["scenario_wr_win"].get(name, [0, 0])
                 if int(cnt) != g or not g or abs(float(rate) - w / g) > 0.006:
                     findings["[scenario] line: a win rate or its (n) is not this window's"] += 1
-            for it in window:
-                for g in it["games"]:
-                    if g["kind"] in ("opponent", "heuristic") and g["winner"] in ("p1", "p2"):
-                        t = tally.setdefault(g["member"], [0, 0])
-                        t[0] += g["winner"] == g["lseat"]
-                        t[1] += 1
             lline = league_lines.get(row["it"], "")
             for name, rate, cnt in _RATE.findall(lline.split(" | ")[-1]):
-                w, g = tally.get(name, [0, 0])
                 if not int(cnt):
                     continue
                 checked += 1
-                if int(cnt) != g:
-                    findings["[league] line: the (n) beside a win rate is not the games decided against it"] += 1
-                elif abs(float(rate) - w / g) > 0.006:
-                    findings["[league] line: the win rate beside (n) is not the rate over those n games"] += 1
+                w, g = want["league_wr_win"].get(name, [0, 0])
+                if int(cnt) != g or not g or abs(float(rate) - w / g) > 0.006:
+                    findings["[league] line: a win rate or its (n) is not this window's"] += 1
         # per-iteration ticks
         with open(os.path.join(root, "ticks.json")) as f:
             ticks = {t["it"]: t for t in json.load(f)["ticks"]}

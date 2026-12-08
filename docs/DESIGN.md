@@ -773,8 +773,10 @@ win-rates from a blocking panel.**
 
 - `scenario_mix` — `{name: share}`, same denominator.
 - `scenario_wr` — `{name: PFSP EMA}`. **Curriculum difficulty, not skill.**
-- `league_wr` — `{name: EMA}` for scripted anchors with games > 0. The only WR signal for
-  the versioned heuristics in the report row.
+- `league_wr` — `{name: EMA}` for scripted anchors with games > 0: the sampler's difficulty
+  signal (alpha 0.1, about a 10-game memory).
+- `league_wr_win` — `{name: [wins, decided games]}` for every league member played this
+  window, past selves included. Window-scoped; what the `[league]` wr table prints.
 - `wr_train` — `{anchor: [wins, games]}` — **the harvest** (§3.4). Window-scoped, reset each report.
 
 NaN/inf are sanitized to `null`.
@@ -1027,7 +1029,8 @@ format is a contract, not cosmetics:
   **whole line** unparseable and drops the entire row, not just one field.
 - `[league it=] games= trained= (self= past= heuristic= attacker= random=) h11= h12=` — the paren
   block is a **strict 5-token sequence** for parsers, so `heuristic=` there is the **merged**
-  v1.0+v1.1+v1.2 count; the split rides *after* the paren.
+  v1.0+v1.1+v1.2 count; the split rides *after* the paren. After the bar, `name=rate(n)` per
+  member: this window's wins over its `n` decided games, hardest first (`nan(0)` unplayed).
 - `[scenario …]`, `[eval …]`, `[warmup]`, `[resume]`, `[stop]`, `[archive]`, `[pcollect]`.
 
 `fishrl.eval.backfill_stats` recovers history from journald into the exact live schemas

@@ -248,6 +248,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # sampler signal masquerading as a winrate. The EMA stays the sampler's input
     # (stats scenario_wr); the printed table and scenario_wr_win are true window rates.
     scen_win: dict = {}
+    # The same per league member (anchors and past selves): [learner wins, decided
+    # games] this window, for the [league] wr table and league_wr_win.
+    league_win: dict = {}
     # Per-window game/health telemetry (reset each report alongside the loss means):
     # game endings (truncation/draw), mirror seat balance, scenario vs full-game
     # episode lengths, forced-decision dilution, and the collect/update wall-clock split.
@@ -380,7 +383,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "acc": acc, "acc_n": acc_n, "win_iters": win_iters, "win_T": win_T,
             "win_elapsed": total_elapsed() - win_start_elapsed,
             "calib_turn": calib_turn, "calib_bucket": calib_bucket, "jwin": jwin,
-            "scen_win": scen_win, "gwin": gwin, "opp_mix": opp_mix, "awin": awin,
+            "scen_win": scen_win, "league_win": league_win, "gwin": gwin,
+            "opp_mix": opp_mix, "awin": awin,
             "scen_mix": scen_mix})
 
     def _load_window_state(w: dict) -> None:
@@ -395,6 +399,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
             calib_bucket[k][:] = v
         scen_win.clear()
         scen_win.update(w["scen_win"])
+        league_win.clear()
+        league_win.update(w.get("league_win", {}))
         scen_mix.clear()
         scen_mix.update(w["scen_mix"])
         win_iters, win_T = int(w["win_iters"]), int(w["win_T"])
@@ -418,6 +424,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             gwin[k] = 0.0
         scen_mix.clear()
         scen_win.clear()
+        league_win.clear()
         jwin["n"] = 0
         jwin["sum"] = 0.0
         jwin["hist"][:] = 0.0
@@ -643,6 +650,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 # Members that never played stay out (their 0.5 prior isn't data).
                 "league_wr": {mm.name: mm.wr for mm in league.anchors
                               if mm.kind in SCRIPTED_KINDS and mm.games > 0},
+                # The window's own rate per league member, past selves included, as
+                # [wins, decided games]: what the [league] wr table prints.
+                "league_wr_win": {k: list(v) for k, v in sorted(league_win.items())},
                 # Harvested anchor outcomes this window as [wins, games] under the eval
                 # convention -- the eval service tops each anchor up to its target and
                 # publishes the combined estimate. Keyed with the EVAL names.
@@ -669,7 +679,12 @@ def train(cfg: Config, models: Models | None = None, log=print,
             # tokens (strict parsers stop at the paren and ignore them; split-aware
             # ones subtract them out), and also lives in stats.json (opp_heuristic,
             # opp_heuristic11, ... opp_heuristic14) and the wr table after the bar,
-            # which names each versioned profile separately.
+            # which names each versioned profile separately. The table is this
+            # window's wins over decided games, n in parens, hardest first; the
+            # EMA that drives sampling is league_wr in stats.json.
+            table = [(mm.name, *league_win.get(mm.name, (0, 0)))
+                     for mm in league.members() if mm.kind != "scenario"]
+            table.sort(key=lambda r: (not r[2], r[1] / r[2] if r[2] else 0.0))
             log(f"[league it={done}] games={mix_total} trained={trained_frac:.2f} "
                 f"(self={opp_mix['self']} past={opp_mix['pastself']} "
                 f"heuristic={sum(opp_mix[k] for k in HEURISTIC_KINDS)} "
@@ -677,7 +692,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 f"random={opp_mix['random']}) "
                 + " ".join(f"{log_token(k)}={opp_mix[k]}" for k in HEURISTIC_KINDS[1:])
                 + " | "
-                f"{league.summary(exclude_kinds=('scenario',))}")
+                + " ".join(f"{name}={(w / g) if g else nan:.2f}({g})" for name, w, g in table))
         # Per-scenario games this window + the PFSP win-rate driving selection
         # (scen_members computed above, before the stats.json report). Every
         # registered scenario is listed (0 games shown too); win-rates are a
@@ -1038,6 +1053,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
                     opp_mix["pastself" if member.kind == "self" else member.kind] += 1
                     if won in ("p1", "p2"):
                         league.update(member, won == lseat)
+                        lw = league_win.setdefault(member.name, [0, 0])
+                        lw[0] += won == lseat
+                        lw[1] += 1
                         if member.kind == "self":       # window wr vs past selves
                             gwin["past_g"] += 1         # (PFSP-weighted pressure gauge)
                             gwin["past_w"] += won == lseat

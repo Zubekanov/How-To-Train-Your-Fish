@@ -1,4 +1,4 @@
-"""Seeded bugs: one representative per class of bug that reached a long run.
+"""Seeded bugs: representatives of each class of bug that reached a long run.
 
 Each is a context manager that patches the running code and restores it on exit, so
 the benchmark needs no branch and leaves the tree untouched. `origin` names the
@@ -216,35 +216,215 @@ def targets_listed_p1_first():
             spec["legal"] = saved[name]
 
 
+# ── config and plumbing ───────────────────────────────────────────────────────
+
+def _entry_config(edit):
+    """The trainer's entry point builds its Config through `edit(kwargs)` first."""
+    from fishrl.audit.runs import _train_main
+    TM = _train_main()
+
+    class Edited(TM.Config):
+        def __init__(self, **kw):
+            edit(kw)
+            super().__init__(**kw)
+
+    return _patched(TM, "Config", Edited)
+
+
+@contextlib.contextmanager
+def cli_flag_dropped():
+    """--critic-epochs is parsed and never reaches the config."""
+    with _entry_config(lambda kw: kw.pop("critic_epochs", None)):
+        yield
+
+
+@contextlib.contextmanager
+def cli_default_differs():
+    """Started with no architecture flags, the trainer builds a model with no
+    transformer layers instead of Config's."""
+    from fishrl.train.config import Config
+
+    def edit(kw):
+        if kw.get("tf_layers") == Config.tf_layers:
+            kw["tf_layers"] = 0
+
+    with _entry_config(edit):
+        yield
+
+
+@contextlib.contextmanager
+def eval_ignores_setting():
+    """The inline evaluation plays under the default text-change mode whatever the
+    run is set to."""
+    from fishrl.eval import metrics
+    real = metrics.panel_winrates
+
+    def panel_winrates(*a, text_change_mode="guided", **kw):
+        return real(*a, **kw)
+
+    with _patched(metrics, "panel_winrates", panel_winrates):
+        yield
+
+
+@contextlib.contextmanager
+def resume_resets_league():
+    """A resumed run starts with an empty league: no past selves, no win rates."""
+    from fishrl.train.pfsp import PFSPLeague
+
+    with _patched(PFSPLeague, "load_state_dict", lambda self, state, make_nets=None: None):
+        yield
+
+
+# ── telemetry ─────────────────────────────────────────────────────────────────
+
+@contextlib.contextmanager
+def headline_from_last_batch():
+    """The report's critic accuracy and Brier score are the last batch's, not the
+    window's."""
+    from fishrl.eval import metrics
+
+    with _patched(metrics, "calib_from_sums", lambda turn_sums, bucket_sums: {}):
+        yield
+
+
+@contextlib.contextmanager
+def choose_first_always_false():
+    """The play-first rate compares the action with the wrong id and never counts one."""
+    from fishrl.train import train_loop as TL
+
+    with _patched(TL, "_CF_FIRST", -1):
+        yield
+
+
+@contextlib.contextmanager
+def window_lost_on_restart():
+    """A restart discards the open report window: its games reach no report row."""
+    from fishrl.train import checkpoint as ckpt
+    real = ckpt.save_checkpoint
+
+    def save_checkpoint(path, payload):
+        real(path, {k: v for k, v in payload.items() if k != "window"})
+
+    with _patched(ckpt, "save_checkpoint", save_checkpoint):
+        yield
+
+
+# ── infrastructure ────────────────────────────────────────────────────────────
+
+@contextlib.contextmanager
+def shm_left_behind():
+    """The collector closes without unlinking its shared memory."""
+    from fishrl.train.pcollect import ParallelCollector
+    real = ParallelCollector.close
+    kept: list = []
+
+    def close(self):
+        kept.extend(self._pool)
+        kept.append(self._ring)
+        self._pool, self._ring = [], None
+        real(self)
+
+    with _patched(ParallelCollector, "close", close):
+        try:
+            yield
+        finally:
+            for block in kept:
+                with contextlib.suppress(Exception):
+                    block.unlink()
+            kept.clear()
+
+
+@contextlib.contextmanager
+def dead_worker_ends_run():
+    """A worker killed mid-game ends the session instead of being replaced."""
+    from fishrl.train.pcollect import ParallelCollector
+
+    def retry(self, failed):
+        if failed:
+            raise failed[0][4]
+        return []
+
+    with _patched(ParallelCollector, "_retry_chunks", retry):
+        yield
+
+
+@contextlib.contextmanager
+def batch_kept_alive():
+    """Every iteration's batch stays referenced: memory grows without bound."""
+    from fishrl.train import train_loop as TL
+    real = TL.ppo_update
+    kept: list = []
+
+    def ppo_update(batch, *a, **kw):
+        kept.append(batch)
+        return real(batch, *a, **kw)
+
+    with _patched(TL, "ppo_update", ppo_update):
+        try:
+            yield
+        finally:
+            kept.clear()
+
+
 SEEDED = {
     "returns_cross_games": dict(
-        cm=returns_cross_games, cls="learning signal", expect="returns",
+        cm=returns_cross_games, cls="learning signal", expect="returns", scope="game",
         origin="747fe50: every game in a buffer bootstrapped into the next one"),
     "decided_game_unlabelled": dict(
-        cm=decided_game_unlabelled, cls="learning signal", expect="returns",
+        cm=decided_game_unlabelled, cls="learning signal", expect="returns", scope="game",
         origin="747fe50: games ended by the free-attack rule recorded winner=None"),
     "cap_scored_as_draw": dict(
-        cm=cap_scored_as_draw, cls="learning signal", expect="returns",
+        cm=cap_scored_as_draw, cls="learning signal", expect="returns", scope="game",
         origin="747fe50: games cut at the decision cap scored as draws"),
     "stack_targets_unseen": dict(
-        cm=stack_targets_unseen, cls="blind observation", expect="aliasing",
+        cm=stack_targets_unseen, cls="blind observation", expect="aliasing", scope="game",
         origin="85dbd23: stack targets invisible to actor and critic"),
     "arrangement_unseen": dict(
-        cm=arrangement_unseen, cls="blind observation", expect="aliasing",
+        cm=arrangement_unseen, cls="blind observation", expect="aliasing", scope="game",
         origin="bfba149, c0589c9: Fact or Fiction piles and builder arrangements invisible"),
     "undo_offered": dict(
-        cm=undo_offered, cls="action space", expect="progress",
+        cm=undo_offered, cls="action space", expect="progress", scope="game",
         origin="3ef51be: cancel actions let the policy stall instead of losing"),
     "alternate_mode_withheld": dict(
-        cm=alternate_mode_withheld, cls="action space", expect="expressibility",
+        cm=alternate_mode_withheld, cls="action space", expect="expressibility", scope="game",
         origin="6653715: a line the bots play that the learner's actions cannot reach"),
     "cycling_withheld": dict(
-        cm=cycling_withheld, cls="action space", expect="expressibility",
+        cm=cycling_withheld, cls="action space", expect="expressibility", scope="game",
         origin="6653715: a line the bots play that the learner's actions cannot reach"),
     "end_step_stop_missing": dict(
-        cm=end_step_stop_missing, cls="action space", expect="expressibility",
+        cm=end_step_stop_missing, cls="action space", expect="expressibility", scope="game",
         origin="7a4f5a4: no stop at the own end step"),
     "targets_listed_p1_first": dict(
-        cm=targets_listed_p1_first, cls="engine asymmetry", expect="seat_swap",
+        cm=targets_listed_p1_first, cls="engine asymmetry", expect="seat_swap", scope="game",
         origin="51e69da: p1-first target lists"),
+    "cli_flag_dropped": dict(
+        cm=cli_flag_dropped, cls="config", expect="config", scope="trainer",
+        origin="5bfa3aa: a learning-rate flag that was inert on every resumed run"),
+    "cli_default_differs": dict(
+        cm=cli_default_differs, cls="config", expect="config", scope="trainer",
+        origin="the command line silently built the flat critic in place of the entity one"),
+    "eval_ignores_setting": dict(
+        cm=eval_ignores_setting, cls="config", expect="config", scope="trainer",
+        origin="evaluation ran under a different belief setting from training"),
+    "resume_resets_league": dict(
+        cm=resume_resets_league, cls="config", expect="resume", scope="trainer",
+        origin="a resume reset the league"),
+    "headline_from_last_batch": dict(
+        cm=headline_from_last_batch, cls="telemetry", expect="telemetry", scope="trainer",
+        origin="e37f82e: the last batch's calibration shown as the window's"),
+    "choose_first_always_false": dict(
+        cm=choose_first_always_false, cls="telemetry", expect="telemetry", scope="trainer",
+        origin="fc3d9eb: choose_first compared a flat action id with 0, always false"),
+    "window_lost_on_restart": dict(
+        cm=window_lost_on_restart, cls="telemetry", expect="telemetry", scope="trainer",
+        origin="65e1865: a restart dropped the open report window"),
+    "shm_left_behind": dict(
+        cm=shm_left_behind, cls="infrastructure", expect="soak", scope="process",
+        origin="655182d: about 14 GB of shared memory left behind per restart"),
+    "dead_worker_ends_run": dict(
+        cm=dead_worker_ends_run, cls="infrastructure", expect="soak", scope="process",
+        origin="79c67f0: one killed worker poisoned the pool and ended the session"),
+    "batch_kept_alive": dict(
+        cm=batch_kept_alive, cls="infrastructure", expect="soak", scope="process",
+        origin="b50cbc3: a leak that ended in the session being killed for memory"),
 }

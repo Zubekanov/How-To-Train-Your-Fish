@@ -819,7 +819,6 @@ def train(cfg: Config, models: Models | None = None, log=print,
             game_errors = int(payload.get("game_errors", 0))
             saved_done = done                           # the file just read is this state
             elapsed_offset = float(payload.get("elapsed", 0.0))
-            _set_rng_state(payload["rng"])
             # Restore league continuity (EMA win-rates + past-self ring). Older
             # checkpoints carry no league keys -> fresh leagues, the old behaviour.
             def _opponent_nets():
@@ -831,6 +830,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 _load_window_state(payload["window"])
             else:
                 win_start_elapsed = total_elapsed()
+            # Last: the league builds each past self as a freshly initialised net
+            # before loading its weights, which draws from the generators.
+            _set_rng_state(payload["rng"])
             n_selves = len(league.selves)
             log(f"[resume] from {resume_path} at it={done} (elapsed {elapsed_offset / 3600.0:.2f}h, "
                 f"league selves={n_selves})")

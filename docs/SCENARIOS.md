@@ -91,7 +91,7 @@ that caused it.
 |---|---|---|
 | Bot against bot, current engine, either seat | The broad distribution of real positions, including seats `best.pt` never takes (the islandless seat, the draw seat) | About 19 ms of CPU per rollout; nearly free |
 | `best.pt` against each bot, v3 code | Positions `best.pt` steers into, and its win rate from them | About 1.2 CPU-seconds per game, 0.75 per rollout |
-| The envelope sampler (`scenarios/envelope.py`) | Positions with a required feature (a named card in hand, a spell on the stack) | Free at reset |
+| The envelope sampler (`scenarios/envelope.py`) | Positions with a required feature (a named card in hand, a spell on the stack), drawn from tables measured on bot games by `fishrl.eval.envelope_census` | Free at reset |
 
 States recorded on the v3 engine load into the current engine once each library slot is
 given empty `run` and `loose_by` fields (section 9, row 1).
@@ -180,6 +180,10 @@ Each of these goes in the DESIGN.md register when the family it belongs to is bu
 - **Islandless practice can over-generalise.** Islandless play is right against v1.3
   (v1.3.1 wins 82.0%) and wrong against v1.4 (which beats v1.3.1 65.5%). Every
   islandless family therefore includes v1.4.
+- **The constructed set has no islandless seat.** Its tables come from games of v1.3
+  and v1.4 against v1.4, and every seat is dealt an Island. With v1.3.1 or v1.3.2 in the
+  learner's seat the game is a different regime (section 9, row 2); those positions come
+  from the recorded-game families.
 - **No measurement yet shows that harvested starts speed learning in this project.** The
   speed-up test in section 7 is that measurement.
 
@@ -188,7 +192,7 @@ Each of these goes in the DESIGN.md register when the family it belongs to is bu
 | # | Claim | Measurement |
 |---|---|---|
 | 1 | v3 states play identically on the current engine | 28 states, 8 rollouts each with v1.3 continuing, run in both code trees: 224 of 224 outcomes equal. Play seeds 5,000,000 to 5,000,003, rollout seeds 5,100,000+. v3 code at `4d55fe8`, current code as of 2026-12-09. |
-| 2 | The constructed set always deals each seat an Island and keeps an unrelated game log | The non-Island cap in `envelope_sample`; 150 sampled starts each of `deckout_short` and `opening_race` with no seat at 0 Islands; a `fish_war` start carrying 31 log lines of its skeleton game, which v1.3.2 reads for discard tells. |
+| 2 | The constructed set's tables are measured, by seat, on games against v1.4 | `python -m fishrl.eval.envelope_census --games 3000`: v1.3 and v1.4 in p1 against v1.4 in p2, 6,000 games, 185,806 turns, seeds 6,500,000 to 6,502,999. A census of all 49 bot pairings (500 games each, seeds 6,300,000 to 6,300,499) shows a second regime the tables leave out: with v1.3.1 or v1.3.2 in p1 against v1.4, that seat has life 20 on 99% of turns or more, no Island on 94 to 100%, 6 to 8 cards in hand and no fish. Old tables against new on the same seeds (v1.3 in the learner's seat against v1.4, 400 starts per scenario, seeds 6,700,000 to 6,700,399, no errors in 14,400 starts; a difference has a standard error near 3.5 points): `opening_race` went from 3.5 lands a seat to 1.5 and from 27.3% to 32.2%; 16 scenarios fell by 2 to 12 points; `fof_split` did not move. `lethal_on_board` has lethal damage on the board in 100% of starts, from 96.5%. No seat holds more lands than turns it has begun. |
 | 3 | `best.pt` has no islandless game | 2,000 games per bot against v1.0, v1.3, v1.3.1, v1.4, seeds 4,200,000+, v3 code at `4d55fe8`, sampled actions, seat p1: an Island in play in all 8,000 games, median first Island on turn 3. With Island plays masked on the same seeds: 55.8 / 39.9 / 16.9 / 13.0% against 92.4 / 74.5 / 39.8 / 64.0% as played. |
 | 4 | Most recorded states are decided by play | 400 `best.pt` games (80 per bot against v1.0, v1.3, v1.3.1, v1.3.2, v1.4), seeds 5,001,000 to 5,001,399; 4,000 states, 7 bots, 8 rollouts each (224,000 rollouts, seeds 5,200,000+): 7% decided the same way for every bot, median spread across bots 0.75. |
 | 5 | Catch-up spots survive confirmation | 600 of those states graded with `best.pt` (6 rollouts, seeds 5,300,000+); 61 selected; on fresh seeds (5,400,000+ and 5,500,000+) the mean gap fell from 0.62 to 0.41, 44 kept, 38 also against a second opponent. |
@@ -206,20 +210,16 @@ tuned. The yield figures could be out by a factor of 1.5.
 
 What has to change before launch, in the order it is needed:
 
-1. **The constructed set (R2).** The envelope was measured on combat bots only and
-   deals every seat an Island; it is re-measured on games of all seven bots, and the
-   set's bot list is reviewed then. Built starts carry the game log of the skeleton
-   game; the log is cleared.
-2. **The original seven.** `known_threat`, `known_threat_random`, `board_presence`,
+1. **The original seven.** `known_threat`, `known_threat_random`, `board_presence`,
    `survive_lethal` and `survive_lethal_single` are removed. `deckout` is replaced by
    `islandless_control`, and `survive_lethal_vision` by the Vision Charm variant of
    `lethal_on_board`.
-3. **Mining (section 5).** The pilot's scripts become code in the repository with tests:
+2. **Mining (section 5).** The pilot's scripts become code in the repository with tests:
    record, grade, select, confirm, and the re-deal of R3 at reset.
-4. **`harvest` and the schedule (sections 6 and 7),** with the held-out fifth of R8 in
+3. **`harvest` and the schedule (sections 6 and 7),** with the held-out fifth of R8 in
    telemetry.
-5. **The speed-up test,** on the training PC with a pool mined there in under an hour,
+4. **The speed-up test,** on the training PC with a pool mined there in under an hour,
    started by the owner. The shares in section 7 are set from its result.
-6. **The full mining run** on the rented machine, then `islandless_control`,
+5. **The full mining run** on the rented machine, then `islandless_control`,
    `island_choice` and `teacher_spots` from its pools.
-7. **The limits of section 8** entered in the DESIGN.md register.
+6. **The limits of section 8** entered in the DESIGN.md register.

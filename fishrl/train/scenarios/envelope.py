@@ -1,15 +1,16 @@
 """Envelope-calibrated state construction for the scenario curriculum.
 
-The manufactured scenarios before 2026-08-21 rebuilt the board from hand-picked
-constants (both players at 4 life, every other Dandân exiled, ten lands on turn 2,
-...). Those states are legal but lie in corners no real game visits, and what a
-policy learns in a corner does not have to transfer. This module replaces the
-constants with a measured ENVELOPE: per turn-bucket distributions of life, lands,
-Island-typed lands, hand size, fish, library and graveyard sizes, plus the
-graveyard's card mix — all taken from 2,000 traced heuristic games (v1.3 mirror +
-v1.2 vs v1.3, the 2026-08-21 Field Guide). A scenario is then just a handful of
-OVERRIDES on top of one shared sampler, and "looks like a real game" is a property
-of the sampler rather than of each scenario's author.
+A constructed scenario rebuilds a board borrowed from a random game. Constants
+picked by hand give boards that are legal but lie in corners no real game visits,
+and what a policy learns in a corner does not have to transfer. So the board is
+drawn from a measured ENVELOPE: per turn bucket and per seat, distributions of
+life, lands, non-Island lands, hand size and fish; per bucket, library and
+graveyard sizes and how often a Day's Undoing sits in exile; plus the graveyard's
+card mix. The tables are the output of fishrl.eval.envelope_census: games of v1.3
+and v1.4 in the learner's seat (p1) against v1.4 in the scripted seat (p2). A
+scenario is then just a handful of OVERRIDES on top of one shared sampler, and
+"looks like a real game" is a property of the sampler rather than of each
+scenario's author.
 
 Construction rules the sampler enforces (each one a thing real games always do):
   * life is 20 - 4k (Dandân is the only damage source);
@@ -37,32 +38,46 @@ from fishrl.train.scenarios.surgery import (is_island, is_land, pool_all_zones,
 DANDAN = "Dandân"
 UNDOING = "Day's Undoing"
 
-# ── the envelope (p10..p90 bands / categorical probabilities per bucket) ──────
-# Buckets are indexed by player-turn number; "lib12" is the library<=12 endgame
-# regardless of turn. Values from the 2026-08-21 per-turn snapshot census.
+# ── the envelope ─────────────────────────────────────────────────────────────
+# Measured at the active player's first main-phase priority of each turn. Bands are
+# the 10th to 90th percentile; life is p(20, 16, 12, 8, 4), nonisl p(0..6 non-Island
+# lands), fish p(0, 1, 2), undoing the share of turns with a Day's Undoing in exile.
+# Printed by: python -m fishrl.eval.envelope_census --games 3000 --workers 20
+# 6000 games, 185806 turns: p1 ['heuristic_1_3', 'heuristic_1_4'] against
+# p2 ['heuristic_1_4'], seeds 6500000 to 6502999
 ENVELOPE = {
-    #            turn      life p(20,16,12,8,4)         lands   nonisl  hand    lib       gy
-    # "1-5" measured 2026-08-24 from 600 traced v3-vs-1.3 games (turns 3-5, ~28k
-    # decisions): life 20 in ~98%, hand p10-p90 5-7, library 61-64, fish 0/1.
-    "1-5":    dict(turn=(3, 5),   life=(.97, .03, .00, .00, .00), lands=(2, 5),  hand=(5, 7), lib=(58, 65), gy=(0, 4)),
-    "6-10":   dict(turn=(6, 10),  life=(.85, .10, .04, .01, .00), lands=(2, 4),  hand=(3, 6), lib=(55, 62), gy=(2, 8)),
-    "11-16":  dict(turn=(11, 16), life=(.75, .12, .08, .04, .01), lands=(4, 7),  hand=(1, 6), lib=(41, 56), gy=(6, 18)),
-    "17-24":  dict(turn=(17, 24), life=(.62, .15, .11, .08, .04), lands=(5, 10), hand=(1, 6), lib=(25, 47), gy=(11, 31)),
-    "25+":    dict(turn=(25, 40), life=(.45, .18, .15, .12, .10), lands=(8, 14), hand=(0, 6), lib=(6, 36),  gy=(14, 44)),
-    "lib12":  dict(turn=(28, 44), life=(.45, .18, .15, .12, .10), lands=(9, 15), hand=(0, 6), lib=(2, 12),  gy=(37, 48)),
+    "1-5": dict(turn=(3, 5), lib=(61, 64), gy=(0, 2), undoing=0.0,
+        p1=dict(life=(1.0, 0.0, 0.0, 0.0, 0.0), lands=(1, 2), nonisl=(0.648, 0.335, 0.017, 0.0, 0.0, 0.0, 0.0), hand=(5, 8), fish=(0.785, 0.215, 0.0)),
+        p2=dict(life=(1.0, 0.0, 0.0, 0.0, 0.0), lands=(1, 2), nonisl=(0.461, 0.52, 0.02, 0.0, 0.0, 0.0, 0.0), hand=(5, 8), fish=(0.782, 0.218, 0.0))),
+    "6-10": dict(turn=(6, 10), lib=(53, 61), gy=(2, 9), undoing=0.025,
+        p1=dict(life=(0.836, 0.11, 0.041, 0.011, 0.002), lands=(2, 4), nonisl=(0.411, 0.405, 0.151, 0.031, 0.002, 0.0, 0.0), hand=(4, 7), fish=(0.762, 0.212, 0.026)),
+        p2=dict(life=(0.851, 0.108, 0.03, 0.009, 0.001), lands=(2, 4), nonisl=(0.345, 0.47, 0.153, 0.029, 0.002, 0.0, 0.0), hand=(4, 7), fish=(0.734, 0.24, 0.027))),
+    "11-16": dict(turn=(11, 16), lib=(40, 54), gy=(5, 19), undoing=0.128,
+        p1=dict(life=(0.738, 0.102, 0.07, 0.054, 0.036), lands=(4, 7), nonisl=(0.187, 0.359, 0.295, 0.127, 0.027, 0.004, 0.001), hand=(2, 7), fish=(0.79, 0.173, 0.038)),
+        p2=dict(life=(0.762, 0.118, 0.056, 0.04, 0.025), lands=(4, 7), nonisl=(0.182, 0.387, 0.291, 0.111, 0.025, 0.003, 0.001), hand=(3, 7), fish=(0.757, 0.207, 0.036))),
+    "17-24": dict(turn=(17, 24), lib=(24, 46), gy=(8, 31), undoing=0.297,
+        p1=dict(life=(0.644, 0.14, 0.091, 0.071, 0.054), lands=(5, 10), nonisl=(0.089, 0.256, 0.338, 0.212, 0.083, 0.019, 0.004), hand=(1, 7), fish=(0.805, 0.152, 0.043)),
+        p2=dict(life=(0.668, 0.153, 0.081, 0.058, 0.039), lands=(5, 9), nonisl=(0.095, 0.293, 0.337, 0.189, 0.068, 0.014, 0.004), hand=(2, 7), fish=(0.758, 0.19, 0.052))),
+    "25+": dict(turn=(25, 40), lib=(7, 38), gy=(10, 42), undoing=0.536,
+        p1=dict(life=(0.505, 0.167, 0.126, 0.107, 0.095), lands=(8, 13), nonisl=(0.041, 0.151, 0.28, 0.286, 0.159, 0.06, 0.022), hand=(1, 7), fish=(0.776, 0.161, 0.063)),
+        p2=dict(life=(0.53, 0.186, 0.122, 0.094, 0.069), lands=(8, 13), nonisl=(0.049, 0.189, 0.307, 0.267, 0.136, 0.039, 0.013), hand=(2, 7), fish=(0.705, 0.209, 0.086))),
+    "lib12": dict(turn=(29, 46), lib=(2, 12), gy=(35, 46), undoing=0.482,
+        p1=dict(life=(0.434, 0.178, 0.141, 0.125, 0.121), lands=(9, 14), nonisl=(0.03, 0.123, 0.25, 0.301, 0.187, 0.076, 0.033), hand=(1, 7), fish=(0.771, 0.165, 0.063)),
+        p2=dict(life=(0.461, 0.189, 0.144, 0.11, 0.097), lands=(8, 14), nonisl=(0.037, 0.154, 0.286, 0.283, 0.158, 0.064, 0.018), hand=(2, 7), fish=(0.676, 0.212, 0.112))),
 }
 LIFE_LEVELS = (20, 16, 12, 8, 4)
-FISH_P = (0.71, 0.24, 0.05)                 # fish per player: 0 / 1 / 2
-NONISLAND_P = (0.23, 0.31, 0.27, 0.14, 0.05)  # non-Island-typed lands per player: 0..4
-# graveyard mix: expected cards per game (both seats) by name; lands enter via
-# mills/cycles (small weights). Used as per-name sampling weight, divided by the
-# number of copies so the weight is per physical card.
-GY_MIX = {DANDAN: 6.3, "Memory Lapse": 6.8, "Accumulated Knowledge": 3.0, "Crystal Spray": 2.5,
-          "Ponder": 2.5, "Brainstorm": 2.4, "Predict": 2.2, "Fact or Fiction": 1.9,
-          "Mind Bend": 1.7, "Metamorphose": 1.5, "Vision Charm": 1.4, "Mystical Tutor": 1.3,
-          UNDOING: 0.3, "Lonely Sandbar": 0.8, "The Surgical Bay": 0.3,
-          "Island": 1.2, "Halimar Depths": 0.15, "Temple of Epiphany": 0.15,
-          "Svyelunite Temple": 0.25, "Mystic Sanctuary": 0.15}
+# Player-turn spans of the buckets; "lib12" is every turn with 12 or fewer library cards.
+BUCKET_TURNS = {"1-5": (3, 5), "6-10": (6, 10), "11-16": (11, 16), "17-24": (17, 24),
+                "25+": (25, 40), "lib12": None}
+NONISLAND_MAX = 6          # non-Island lands per seat are tabulated 0..6, the last "6 or more"
+# graveyard mix: cards in the graveyard at the end of a game, by name. Used as a
+# per-name sampling weight, divided by the number of copies so it is per card.
+GY_MIX = {DANDAN: 5.65, "Memory Lapse": 4.64, "Accumulated Knowledge": 2.59, "Brainstorm": 2.00,
+          "Lonely Sandbar": 1.92, "Predict": 1.91, "Ponder": 1.87, "Crystal Spray": 1.65,
+          "Fact or Fiction": 1.37, "Island": 1.29, "Mystical Tutor": 1.29, "Mind Bend": 1.17,
+          "Metamorphose": 1.17, "Vision Charm": 1.01, "The Surgical Bay": 0.96, UNDOING: 0.24,
+          "Svyelunite Temple": 0.16, "Temple of Epiphany": 0.15, "Mystic Sanctuary": 0.14,
+          "Halimar Depths": 0.13}
 REMOVAL = ("Mind Bend", "Crystal Spray", "Metamorphose", "Vision Charm")
 INSTANTS = ("Memory Lapse", "Crystal Spray", "Mind Bend", "Metamorphose", "Vision Charm",
             "Accumulated Knowledge", "Brainstorm", "Predict", "Mystical Tutor", "Fact or Fiction")
@@ -83,8 +98,8 @@ def _u(rng, lo, hi):
 
 class Overrides:
     """The knobs a scenario sets on top of the envelope. Everything not set is
-    sampled from the bucket. Fish counts are per seat; `fish_relation` re-samples
-    until p1's count relates to p2's as asked ("ahead" / "behind" / "level")."""
+    sampled from the bucket. Fish counts are per seat; `fish_relation` keeps the
+    pairs where p1's count relates to p2's as asked ("ahead" / "behind" / "level")."""
 
     def __init__(self, *, p1_fish=None, p2_fish=None, total_fish_min=0, fish_relation=None,
                  p1_life_min=None, p1_life_max=None, lethal_on_p1=False,
@@ -114,6 +129,29 @@ def _pick(rng, v):
     return int(v)
 
 
+def _weights(v, values, table) -> dict:
+    """{value: weight} for one seat: the scenario's override, else the bucket's table."""
+    if v is None:
+        return dict(zip(values, table))
+    if isinstance(v, dict):
+        return dict(v)
+    if isinstance(v, tuple):
+        return {k: 1.0 for k in range(v[0], v[1] + 1)}
+    return {int(v): 1.0}
+
+
+def _draw(rng, weights: dict, what: str):
+    """A key of `weights` by weight. Overrides that leave no key are a scenario error."""
+    keys = [k for k, w in weights.items() if w > 0]
+    if not keys:
+        raise ValueError(f"envelope: no {what} satisfies the scenario's overrides")
+    return keys[_cat(rng, [weights[k] for k in keys])]
+
+
+_FISH_RELATION = {None: lambda a, b: True, "ahead": lambda a, b: a > b,
+                  "behind": lambda a, b: a < b, "level": lambda a, b: a == b}
+
+
 def _pop_named(bag: list, g, name: str):
     for i, iid in enumerate(bag):
         if g.objects[iid].name == name:
@@ -137,30 +175,31 @@ def envelope_sample(g, rng, bucket: str, ov: Overrides | None = None) -> dict:
     active = g.active_player
 
     # ── 1. sample the per-seat parameters ─────────────────────────────────────
-    for _ in range(200):
-        fish = {s: (_pick(rng, getattr(ov, f"{s}_fish")) if getattr(ov, f"{s}_fish") is not None
-                    else _cat(rng, FISH_P)) for s in ("p1", "p2")}
-        if fish["p1"] + fish["p2"] < ov.total_fish_min:
-            continue
-        rel = ov.fish_relation
-        if rel == "ahead" and not fish["p1"] > fish["p2"]: continue
-        if rel == "behind" and not fish["p1"] < fish["p2"]: continue
-        if rel == "level" and fish["p1"] != fish["p2"]: continue
-        break
+    # fish and life are drawn from the tables conditioned on the scenario's overrides
+    related = _FISH_RELATION[ov.fish_relation]
+    f1 = _weights(ov.p1_fish, (0, 1, 2), env["p1"]["fish"])
+    f2 = _weights(ov.p2_fish, (0, 1, 2), env["p2"]["fish"])
+    pair = _draw(rng, {(a, b): f1[a] * f2[b] for a in f1 for b in f2
+                       if a + b >= ov.total_fish_min and related(a, b)}, "fish count")
+    fish = {"p1": pair[0], "p2": pair[1]}
     life = {}
     for s in ("p1", "p2"):
-        for _ in range(200):
-            v = LIFE_LEVELS[_cat(rng, env["life"])]
-            if s == "p1":
-                if ov.p1_life_min is not None and v < ov.p1_life_min: continue
-                if ov.p1_life_max is not None and v > ov.p1_life_max: continue
-                if ov.lethal_on_p1 and v > 4 * fish["p2"]: continue
-            break
-        life[s] = v
-    lands = {s: _u(rng, *env["lands"]) for s in ("p1", "p2")}
+        levels = dict(zip(LIFE_LEVELS, env[s]["life"]))
+        if s == "p1":
+            levels = {v: w for v, w in levels.items()
+                      if (ov.p1_life_min is None or v >= ov.p1_life_min)
+                      and (ov.p1_life_max is None or v <= ov.p1_life_max)
+                      and (not ov.lethal_on_p1 or v <= 4 * fish["p2"])}
+        life[s] = _draw(rng, levels, f"{s} life")
+    turn = _u(rng, *env["turn"])
+    if (turn % 2 == 1) != (active == g.first_player):       # parity of turn_number ↔ active seat
+        turn += 1 if turn < env["turn"][1] else -1
+    # a seat has had one land drop for each turn it has begun
+    begun = {s: (turn + 1) // 2 if s == g.first_player else turn // 2 for s in ("p1", "p2")}
+    lands = {s: min(_u(rng, *env[s]["lands"]), begun[s]) for s in ("p1", "p2")}
     nonisl = {}
     for s in ("p1", "p2"):
-        n = min(_cat(rng, NONISLAND_P), lands[s] - 1)      # >= 1 Island-typed land always
+        n = min(_cat(rng, env[s]["nonisl"]), lands[s] - 1)  # >= 1 Island-typed land always
         nonisl[s] = max(n, 0)
     if ov.p2_islands is not None:                          # e.g. exactly one Island (last-Island line)
         isl = _pick(rng, ov.p2_islands)
@@ -180,12 +219,11 @@ def envelope_sample(g, rng, bucket: str, ov: Overrides | None = None) -> dict:
                 lands[s] -= 1                           # or just own one land fewer
         elif sum(nonisl.values()) > 10:
             s = max(("p1", "p2"), key=lambda k: nonisl[k]); nonisl[s] -= 1
+            if s == "p2" and ov.p2_islands is not None:
+                lands[s] -= 1                           # its Island count is fixed
         else:
             break
-    hand = {s: _u(rng, *env["hand"]) for s in ("p1", "p2")}
-    turn = _u(rng, *env["turn"])
-    if (turn % 2 == 1) != (active == g.first_player):       # parity of turn_number ↔ active seat
-        turn += 1
+    hand = {s: _u(rng, *env[s]["hand"]) for s in ("p1", "p2")}
 
     # ── 2. empty every zone and sort the deck ─────────────────────────────────
     pool = pool_all_zones(g)
@@ -251,7 +289,7 @@ def envelope_sample(g, rng, bucket: str, ov: Overrides | None = None) -> dict:
             put_hand(g, s, rest.pop())
 
     # ── 5. exile (resolved Undoings only), then library size, graveyard = rest ─
-    if env["gy"][1] >= 14 and rng.random() < 0.25:
+    if rng.random() < env["undoing"]:
         iid = _pop_named(rest, g, UNDOING)
         if iid is not None: put_exile(g, iid)
     lib_n = _pick(rng, ov.library) if ov.library is not None else _u(rng, *env["lib"])

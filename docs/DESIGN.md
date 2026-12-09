@@ -425,9 +425,12 @@ The seven original scenarios were *complete manufactures from hand constants* (b
 4 life, every other Dandân exiled, ten lands on turn 2) — legal states in corners no real game
 visits, four of them ending on proxy terminators. They stay registered at weight 0. The
 replacement set is built by one shared sampler, `envelope_sample`, which randomises inside a
-measured envelope of real game states (per-turn-bucket bands of life / lands / Island-typed lands
-/ hand / fish / library / graveyard, the graveyard drawn from the real cast mix, exile = resolved
-Undoings, zone conservation) and each scenario adds only a few `Overrides`. All end by the
+measured envelope of real game states (per turn bucket and seat: life / lands / non-Island lands
+/ hand / fish; per bucket: library / graveyard / how often an Undoing sits in exile; the graveyard
+drawn from the real card mix; zone conservation; no seat with more lands than turns it has
+begun) and each scenario adds only a few `Overrides`, which condition the fish and life tables
+or fix a value outright. The tables are printed by `python -m fishrl.eval.envelope_census`
+from games of v1.3 and v1.4 in the learner's seat against v1.4 in the scripted seat. All end by the
 natural game result. Members: `fish_war`, `response_window` (+`_bend`), `protect_the_fish`,
 `removal_in_hand`, `deckout_short`, `deckout_with_fish`, `lethal_on_board`, `steer_the_top`,
 `undoing_call` — each aimed at a gap measured by the 13k-game trace / 700-game critic ledger
@@ -441,8 +444,8 @@ splits were the degenerate 0–5 at BOTH checkpoints (game wr .27 vs .51 for 2�
 overall wr climbed .41→.53 — the split is 5–6 `PICK` toggles whose payoff routes through the
 opponent's choice, and general training demonstrably doesn't reach it. `fof_pick` — the same
 resolution from the caster's seat (FoF + 4 untapped in hand; cast timing stays a free
-decision). `opening_race` — new measured `"1-5"` envelope bucket (turns 3–5, life 20 ~98%,
-hand 5–7, lib 58–65); half the starts behind on fish, for the 26% of losses decided before
+decision). `opening_race` — the `"1-5"` envelope bucket (turns 3–5, life 20, one or two lands,
+hand 5–8, lib 61–64); half the starts behind on fish, for the 26% of losses decided before
 v ever reaches 0.5.
 
 Added 2026-08-26 (plateau mine at it=122.7k; journal `2026-08-26-weakness-mine-122k.md`):
@@ -1342,6 +1345,7 @@ here with its reason; the 2026-12-05 audit (three independent passes, plus a rep
 | Combat damage is assigned automatically, lethal first | Nothing in this pool: its one creature, Dandân, has no trample | The bots are assigned the same way |
 | Capacities `HAND=16`, `BF=34`, `PICK_K=64`, `CMP_K=20`, stack view 8, known-library view 12 | Only beyond the observed maxima: hand 14 and battlefield 23 in bot games, stack 7 and 9 known library slots in random play | Fixed tensor shapes |
 | Brainstorm wipes the opponent's knowledge of the caster's whole hand (`engine._forget_hand`) | "X is in hand or in the top two" | Engine-level and symmetric: the bots read the same knowledge |
+| Constructed scenarios deal every seat an Island, from tables measured on games of v1.3 and v1.4 against v1.4 | Invented positions in which a seat plays islandless | Islandless positions come from recorded games ([SCENARIOS.md](SCENARIOS.md) section 6); in bot games the islandless seat is a separate regime (life 20, no fish, a full hand) that one set of tables cannot blend with combat play |
 | Decision cap (2,000 decisions; 1,000 for the learner against a bot) | Games past it are truncated | The tail bootstraps from the critic, not scored as a draw |
 
 Per-name count globals (`belief`, `unseen`, `lib_counts`) are divided by

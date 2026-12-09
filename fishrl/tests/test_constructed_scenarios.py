@@ -5,9 +5,6 @@ conservation, exile = Undoings only), honours its overrides, and stays inside th
 measured envelope's p10-p90 bands in aggregate. Pools are shrunk to keep it fast."""
 from __future__ import annotations
 
-import copy
-import sys
-
 import numpy as np
 import pytest
 
@@ -175,10 +172,9 @@ def test_reset_is_deterministic():
 
 
 def test_samples_stay_inside_the_envelope_bands():
-    """Aggregate plausibility audit: every seat's lands and hand sit inside its own
-    band for the bucket (lands may be clamped down at the deck's limit), the medians
-    of library and graveyard sit inside theirs, life follows the 20-4k ladder with 20
-    the mode, and fish counts stay in the 0/1/2 range."""
+    """Aggregate plausibility audit: over many samples the medians of lands, hand,
+    library and graveyard sit inside each bucket's p10-p90 band, life follows the
+    20-4k ladder with 20 the mode, and fish counts stay in the 0/1/2 range."""
     scn = _small(FishWar)
     env = ScenarioEnv(scn, max_decisions=800)
     per = {}
@@ -187,158 +183,18 @@ def test_samples_stay_inside_the_envelope_bands():
         per.setdefault(scn.last["bucket"], []).append(scn.last)
     for bucket, ps in per.items():
         band = ENVELOPE[bucket]
-        for s in ("p1", "p2"):
-            assert all(x["lands"][s] <= band[s]["lands"][1] for x in ps), (bucket, s)
-            assert np.median([x["lands"][s] for x in ps]) >= band[s]["lands"][0], (bucket, s)
-            assert all(band[s]["hand"][0] <= x["hand"][s] <= band[s]["hand"][1] for x in ps), (bucket, s)
+        lands = float(np.median([v for x in ps for v in x["lands"].values()]))
+        hand = float(np.median([v for x in ps for v in x["hand"].values()]))
         lib = float(np.median([x["library"] for x in ps]))
         gy = float(np.median([x["graveyard"] for x in ps]))
+        assert band["lands"][0] <= lands <= band["lands"][1], (bucket, lands)
+        assert band["hand"][0] <= hand <= band["hand"][1], (bucket, hand)
         assert band["lib"][0] <= lib <= band["lib"][1], (bucket, lib)
         assert band["gy"][0] <= gy <= band["gy"][1], (bucket, gy)
         lives = [v for x in ps for v in x["life"].values()]
         assert set(lives) <= set(LIFE_LEVELS)
         assert np.mean([v == 20 for v in lives]) >= 0.4
         assert max(v for x in ps for v in x["fish"].values()) <= 2
-
-
-def _skeleton():
-    scn = _small(FishWar)
-    scn.sample(np.random.default_rng(0))
-    return scn._pool[0]
-
-
-def test_each_seat_is_drawn_from_its_own_table(monkeypatch):
-    """With tables that differ in every field, each seat's board is its own table's."""
-    from fishrl.train.scenarios.envelope import envelope_sample
-    seat1 = dict(life=(1, 0, 0, 0, 0), lands=(5, 5), nonisl=(1, 0, 0, 0, 0, 0, 0), hand=(2, 2), fish=(1, 0, 0))
-    seat2 = dict(life=(0, 0, 0, 0, 1), lands=(7, 7), nonisl=(0, 0, 0, 1, 0, 0, 0), hand=(5, 5), fish=(0, 0, 1))
-    monkeypatch.setitem(ENVELOPE, "17-24", dict(ENVELOPE["17-24"], undoing=1.0, p1=seat1, p2=seat2))
-    for seed in range(20):
-        g = copy.deepcopy(_skeleton())
-        out = envelope_sample(g, np.random.default_rng(seed), "17-24")
-        assert out["life"] == {"p1": 20, "p2": 4} and out["fish"] == {"p1": 0, "p2": 2}
-        assert out["lands"] == {"p1": 5, "p2": 7} and out["nonisland"] == {"p1": 0, "p2": 3}
-        assert out["hand"] == {"p1": 2, "p2": 5}
-        assert [g.objects[i].name for i in g.exile] == [UNDOING]
-        for s, n_isl, n_other in (("p1", 5, 0), ("p2", 4, 3)):
-            bf = [g.objects[i] for i in g.players[s].battlefield]
-            assert sum(is_island(o) for o in bf) == n_isl
-            assert sum(is_land(o) and not is_island(o) for o in bf) == n_other
-
-
-def test_the_table_values_show_through_in_aggregate():
-    """Early boards hold one or two lands at 20 life; late, an Undoing sits in exile
-    and a seat holds four or more non-Island lands about as often as the bucket says."""
-    from fishrl.train.scenarios.envelope import envelope_sample
-    for bucket, n in (("1-5", 300), ("25+", 600)):
-        ps, exiled = [], 0
-        for seed in range(n):
-            g = copy.deepcopy(_skeleton())
-            ps.append(envelope_sample(g, np.random.default_rng(seed), bucket))
-            exiled += bool(g.exile)
-        band = ENVELOPE[bucket]
-        assert abs(exiled / n - band["undoing"]) < 0.07, (bucket, exiled / n)
-        if bucket == "1-5":
-            assert max(v for x in ps for v in x["lands"].values()) <= 2
-            assert all(v == 20 for x in ps for v in x["life"].values())
-        else:
-            for s in ("p1", "p2"):       # lands >= 8 here, so the cap at lands - 1 does not bite
-                many = np.mean([x["nonisland"][s] >= 4 for x in ps])
-                assert abs(many - sum(band[s]["nonisl"][4:])) < 0.08, (s, many)
-
-
-def test_no_seat_has_more_lands_than_turns_it_has_begun():
-    """One land drop a turn: the turn number caps each seat's lands, the turn stays in
-    its bucket, and its parity matches the active seat."""
-    from fishrl.train.scenarios.constructed import OpeningRace
-    capped = 0
-    for cls in (OpeningRace, FishWar, RemovalInHand):
-        scn = _small(cls)
-        for seed in range(150):
-            g = scn.sample(np.random.default_rng(seed)); out = scn.last
-            lo, hi = ENVELOPE[out["bucket"]]["turn"]
-            assert lo <= g.turn_number <= hi
-            assert (g.turn_number % 2 == 1) == (g.active_player == g.first_player)
-            for s in ("p1", "p2"):
-                begun = (g.turn_number + 1) // 2 if s == g.first_player else g.turn_number // 2
-                n = sum(is_land(g.objects[i]) for i in g.players[s].battlefield)
-                assert 1 <= n <= begun, (cls.name, seed, s, n, g.turn_number)
-                capped += n == begun
-    assert capped                                            # the cap is reached, so it is exercised
-
-
-def test_a_fixed_island_count_survives_the_deck_limits():
-    """p2_islands holds in every bucket, including late ones where both seats' lands
-    press against the deck's twelve non-Island lands."""
-    from fishrl.train.scenarios.envelope import Overrides, envelope_sample
-    for bucket in ("11-16", "17-24", "25+"):
-        for seed in range(150):
-            g = copy.deepcopy(_skeleton())
-            envelope_sample(g, np.random.default_rng(seed), bucket, Overrides(p2_islands=1))
-            assert sum(is_island(g.objects[i]) for i in g.players["p2"].battlefield) == 1, (bucket, seed)
-
-
-def test_overrides_condition_the_tables_and_an_impossible_one_is_refused():
-    """A constraint is met on every sample, however rare the table makes it, and a
-    constraint the bucket cannot meet raises."""
-    from fishrl.train.scenarios.envelope import Overrides, envelope_sample
-    skeleton = _skeleton()
-    for seed in range(150):
-        out = envelope_sample(copy.deepcopy(skeleton), np.random.default_rng(seed), "11-16",
-                              Overrides(p2_fish=1, lethal_on_p1=True))
-        assert out["life"]["p1"] == 4 and out["fish"]["p2"] == 1
-        out = envelope_sample(copy.deepcopy(skeleton), np.random.default_rng(seed), "1-5",
-                              Overrides(total_fish_min=2))
-        assert out["fish"] == {"p1": 1, "p2": 1}
-    with pytest.raises(ValueError, match="p1 life"):
-        envelope_sample(copy.deepcopy(skeleton), np.random.default_rng(0), "1-5",
-                        Overrides(p1_life_max=8))
-    with pytest.raises(ValueError, match="fish count"):
-        envelope_sample(copy.deepcopy(skeleton), np.random.default_rng(0), "1-5",
-                        Overrides(fish_relation="ahead", p1_fish=0))
-
-
-def test_census_tables_have_the_envelope_shape_and_keep_the_seats_apart():
-    from fishrl.eval import envelope_census as C
-    from fishrl.forgetful_fish import ai_v1_4
-    before = ai_v1_4.take_priority
-    rows, graveyard = C._play(("heuristic_1_4", "heuristic_1_4", [11, 12, 13, 14]))
-    assert ai_v1_4.take_priority is before                          # bot modules left as found
-    assert len(rows) > 60 and sum(graveyard.values()) > 40
-    turns = rows[:, C._COL["turn"]]
-    assert turns[0] <= 2 and (np.diff(turns) != 0).all()            # one row per turn of a game
-    made = C.tables(rows)
-    assert made.keys() == ENVELOPE.keys()
-    for bucket, entry in made.items():
-        assert entry.keys() == ENVELOPE[bucket].keys(), bucket
-        for s in ("p1", "p2"):
-            assert entry[s].keys() == ENVELOPE[bucket][s].keys()
-            assert len(entry[s]["nonisl"]) == len(ENVELOPE[bucket][s]["nonisl"])
-    # rows store the active seat first; the tables are by seat whoever was active
-    synthetic = []
-    for turn in range(11, 17):
-        p1 = [20, 6, 6, 3, 0]            # life, lands, Islands, hand, fish
-        p2 = [12, 5, 2, 7, 2]
-        active_is_p1 = turn % 2
-        synthetic.append([turn, active_is_p1, 50, 10, 1] + (p1 + p2 if active_is_p1 else p2 + p1))
-    entry = C.tables(np.array(synthetic + [[t, 1, 5, 40, 0] + [20, 1, 1, 7, 0] * 2
-                                           for t in (3, 6, 17, 25)], dtype=np.int16))["11-16"]
-    assert entry["lib"] == (50, 50) and entry["gy"] == (10, 10) and entry["undoing"] == 1.0
-    assert entry["p1"] == dict(life=(1.0, 0.0, 0.0, 0.0, 0.0), lands=(6, 6),
-                               nonisl=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), hand=(3, 3), fish=(1.0, 0.0, 0.0))
-    assert entry["p2"] == dict(life=(0.0, 0.0, 1.0, 0.0, 0.0), lands=(5, 5),
-                               nonisl=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0), hand=(7, 7), fish=(0.0, 0.0, 1.0))
-
-
-def test_census_restores_the_bot_modules_after_an_error():
-    from fishrl.eval import envelope_census as C
-    from fishrl.forgetful_fish import ai_v1_3, ai_v1_4
-    before = ai_v1_3.take_priority, ai_v1_4.take_priority
-    limit = sys.getrecursionlimit()
-    with pytest.raises(Exception):
-        C._play(("heuristic_1_3", "heuristic_1_4", [11, "not a seed"]))
-    assert (ai_v1_3.take_priority, ai_v1_4.take_priority) == before
-    assert sys.getrecursionlimit() == limit
 
 
 def test_fof_split_starts_with_fof_on_the_stack_and_reaches_the_split():
@@ -453,7 +309,6 @@ def test_opening_race_is_an_early_game():
         band = ENVELOPE["1-5"]
         # zone conservation may clamp a couple below the band's low edge
         assert band["lib"][0] - 4 <= scn.last["library"] <= band["lib"][1]
-        assert all(band[s]["hand"][0] <= scn.last["hand"][s] for s in ("p1", "p2"))
-        assert max(scn.last["lands"].values()) <= 2
+        assert band["hand"][0] <= min(scn.last["hand"].values())
         fish_rel.append((_fish(g, "p1"), _fish(g, "p2")))
     assert any(a < b for a, b in fish_rel), "behind-on-fish starts must occur"

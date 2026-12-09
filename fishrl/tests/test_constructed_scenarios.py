@@ -96,6 +96,28 @@ def test_constructed_scenario_plays_out_against_each_of_its_bots(cls):
             assert env.g.result.get("status") in ("p1_wins", "p2_wins"), (cls.name, profile)
 
 
+def test_lands_are_sorted_by_printed_type():
+    """A skeleton whose game retyped Islands (Mind Bend and the like) still yields
+    the sampled land mix: the deck is sorted by printed type."""
+    from fishrl.forgetful_fish.state import add_text_change
+
+    scn = FishWar(); scn.pool_n = 6; scn.pool_max_games = 400
+    scn.ensure_pool()
+    for g in scn._pool:
+        islands = [o for o in g.objects.values() if o.name == "Island"]
+        for o in islands[:14]:
+            add_text_change(o, "Island", "Swamp", eot=False, turn=g.turn_number)
+        assert sum(is_island(o) for o in g.objects.values()) <= 8
+    for seed in range(40):
+        g = scn.sample(np.random.default_rng(seed))
+        for s in ("p1", "p2"):
+            lands = [g.objects[i] for i in g.players[s].battlefield if is_land(g.objects[i])]
+            assert len(lands) == scn.last["lands"][s]
+            assert sum(not is_island(o) for o in lands) == scn.last["nonisland"][s], (seed, s)
+        assert sum(is_island(o) for o in g.objects.values()) == 22
+        assert not any(o.text_changes for o in g.objects.values())
+
+
 def test_overrides_are_honoured():
     env = ScenarioEnv(_small(RemovalInHand), max_decisions=2000)
     for seed in range(6):

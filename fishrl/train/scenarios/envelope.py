@@ -29,6 +29,7 @@ from __future__ import annotations
 import numpy as np
 
 from fishrl.forgetful_fish import engine as E
+from fishrl.forgetful_fish.state import revert_text_changes
 from fishrl.train.scenarios.surgery import (is_island, is_land, pool_all_zones,
                                             put_battlefield, put_exile, put_graveyard,
                                             put_hand, rebuild_library)
@@ -192,6 +193,7 @@ def envelope_sample(g, rng, bucket: str, ov: Overrides | None = None) -> dict:
     for iid in pool:
         o = g.objects.get(iid)
         if o is None: continue
+        revert_text_changes(o)      # sort by printed type: the skeleton's game may have retyped lands
         (creatures if E._is_creature(o) else islands if is_island(o)
          else other_lands if is_land(o) else spells).append(iid)
     rng.shuffle(creatures); rng.shuffle(islands); rng.shuffle(other_lands); rng.shuffle(spells)

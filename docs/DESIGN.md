@@ -369,6 +369,9 @@ alternate seats by parity.
 
 ### 1.9 The scenario curriculum
 
+How scenarios are chosen, built, scheduled and judged for the fresh run is set out in
+[SCENARIOS.md](SCENARIOS.md); this section describes the mechanism as the code has it.
+
 Sparse terminal reward over 200-decision games is a brutal credit-assignment problem, and some
 strategic situations (a tight deckout race) essentially never arise from a random start. Scenarios
 address **exploration**, not reward.

@@ -189,6 +189,7 @@ def envelope_sample(g, rng, bucket: str, ov: Overrides | None = None) -> dict:
 
     # ── 2. empty every zone and sort the deck ─────────────────────────────────
     pool = pool_all_zones(g)
+    g.log = []                      # the skeleton game's history is not this board's
     creatures, islands, other_lands, spells = [], [], [], []
     for iid in pool:
         o = g.objects.get(iid)

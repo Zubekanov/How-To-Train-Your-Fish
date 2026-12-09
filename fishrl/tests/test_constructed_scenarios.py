@@ -62,6 +62,8 @@ def test_constructed_scenario_resets_legally_and_ends_naturally(cls):
         assert g.players["p2"].is_ai
         assert g.players["p2"].ai_profile == episode_profile(seed, scn.engine_profiles)
         assert scn.terminator(env) is None                       # natural result only
+        # the log holds this board's own events only, none of the skeleton game's
+        assert len(g.log) <= 3 and not any("rolled" in ln or "chooses to play" in ln for ln in g.log)
         for s in ("p1", "p2"):
             assert g.players[s].life in LIFE_LEVELS
             assert _fish(g, s) == 0 or _islands(g, s) >= 1

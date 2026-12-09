@@ -57,10 +57,11 @@ that caused it.
 - **R4. The learner is placed before the decision.** Timing, targets and the option to
   do nothing stay the learner's. No authored piles or library tops, and no knowledge
   the seat could not have in a real game.
-- **R5. Seats.** The learner takes either seat, in scenarios and in bot games. The other
-  seat is a league bot chosen for the lesson, and it varies: a family plays against the
-  bot its spots were recorded against and at least one other. The policy-in-both-seats
-  share stays strictly between 0 and 1.
+- **R5. Seats and bots.** The learner sits as p1. The seat label carries nothing: a die
+  roll decides who plays first, and the observation is relative to the viewer (section
+  9, row 9). The other seat is a league bot chosen for the lesson. A family of recorded
+  spots plays against the bot its spots were recorded against and at least one other.
+  The policy-in-both-seats share stays strictly between 0 and 1.
 - **R6. Admission needs evidence.** A new family states: the gap (what the learner or
   the reference does, how often, what it costs in full-game win rate), the games, seeds
   and code behind it, and why league games alone will not close it soon enough.
@@ -136,7 +137,7 @@ source. The pilot searched 54 spots: five choices passed the screen with a mean 
 | `islandless_control` | 2 | Deckout control over a long library with no Island: parity, counters as library control, draw timing | Recorded games with v1.3.1 or v1.3.2 in the learner's seat, one or both seats without an Island, library 20 to 60 | v1.3, v1.4, v1.3.1, v1.3.2 | Win rate against v1.3.1 and v1.3.2; wins by library |
 | `island_choice` | 2 | Whether to open an Island at all, given the opponent | Turns 1 to 5, Islands and other lands in hand, none forced into play | All four of v1.3, v1.3.1, v1.3.2, v1.4 | Island-opening rate by opponent; win rate against v1.3.2 |
 | `teacher_spots` | 2 | Positions a bot wins and `best.pt` loses | Mined (section 5), confirmed | The source bot and its pair | Losses against the teacher's source bot |
-| The 18 constructed scenarios | 1 | Named in `scenarios/constructed.py`, each from a measured v3 weakness | Envelope sampler | Rotating bots | As recorded per scenario in DESIGN.md 1.9 |
+| The 18 constructed scenarios | 1 | Named in `scenarios/constructed.py`, each from a measured v3 weakness | Envelope sampler | v1.4 | As recorded per scenario in DESIGN.md 1.9 |
 
 `islandless_control` takes the place of `deckout` as the long-library deckout scenario.
 `lethal_on_board` has a variant with Vision Charm in the learner's hand, so that changing
@@ -187,13 +188,15 @@ Each of these goes in the DESIGN.md register when the family it belongs to is bu
 | # | Claim | Measurement |
 |---|---|---|
 | 1 | v3 states play identically on the current engine | 28 states, 8 rollouts each with v1.3 continuing, run in both code trees: 224 of 224 outcomes equal. Play seeds 5,000,000 to 5,000,003, rollout seeds 5,100,000+. v3 code at `4d55fe8`, current code as of 2026-12-09. |
-| 2 | The live set faces v1.3 only, always deals each seat an Island, and keeps an unrelated game log | `Scenario.engine_profile` in `scenarios/base.py`; the non-Island cap in `envelope_sample`; 150 sampled starts each of `deckout_short` and `opening_race` with no seat at 0 Islands; a `fish_war` start carrying 31 log lines of its skeleton game, which v1.3.2 reads for discard tells. |
+| 2 | The constructed set always deals each seat an Island and keeps an unrelated game log | The non-Island cap in `envelope_sample`; 150 sampled starts each of `deckout_short` and `opening_race` with no seat at 0 Islands; a `fish_war` start carrying 31 log lines of its skeleton game, which v1.3.2 reads for discard tells. |
 | 3 | `best.pt` has no islandless game | 2,000 games per bot against v1.0, v1.3, v1.3.1, v1.4, seeds 4,200,000+, v3 code at `4d55fe8`, sampled actions, seat p1: an Island in play in all 8,000 games, median first Island on turn 3. With Island plays masked on the same seeds: 55.8 / 39.9 / 16.9 / 13.0% against 92.4 / 74.5 / 39.8 / 64.0% as played. |
 | 4 | Most recorded states are decided by play | 400 `best.pt` games (80 per bot against v1.0, v1.3, v1.3.1, v1.3.2, v1.4), seeds 5,001,000 to 5,001,399; 4,000 states, 7 bots, 8 rollouts each (224,000 rollouts, seeds 5,200,000+): 7% decided the same way for every bot, median spread across bots 0.75. |
 | 5 | Catch-up spots survive confirmation | 600 of those states graded with `best.pt` (6 rollouts, seeds 5,300,000+); 61 selected; on fresh seeds (5,400,000+ and 5,500,000+) the mean gap fell from 0.62 to 0.41, 44 kept, 38 also against a second opponent. |
 | 6 | Beyond spots survive less often and are one class | 34 selected; gap 0.68 to 0.32 on fresh seeds; 17 kept, 10 also against a second opponent. Of the kept spots, 21 of 22 on the looser criterion have `best.pt` controlling an Island against an opponent with none. |
 | 7 | Single-decision puzzles are rare | 54 spots, every complete first choice, v1.4 and v1.3.2 continuing, 8 re-deals (seeds 5,700,000+); 5 selected, re-tested on 24 (5,800,000+): gain 0.38 to 0.06, 1 kept. |
 | 8 | Mining cost | Per 400 source games on 20 workers: record 35 s, bot grades 213 s, `best.pt` grades about 15 minutes, confirmation about 2 minutes. Extrapolated yield about 290 catch-up and 110 beyond spots; a pool of 2,000 confirmed spots is 3 to 4 hours on the training PC. |
+| 9 | The seat label is neutral | 5,000 v1.3 mirror games, seeds 6,000,000 to 6,004,999, `fishrl.eval.heuristic_duel`: p1 wins 50.2% (+-1.4) and plays first in 50.1%. `_roll_to_start` in the engine; the encoder takes the viewer as its argument. |
+| 10 | v1.4 is the harder scripted seat in every constructed scenario | v1.3 in the learner's seat, 300 scripted starts per scenario and bot, seeds 6,100,000 to 6,100,299 (the same boards for both bots), 10,800 games, no errors: the seat wins 21 to 71% against v1.3 and 20 to 59% against v1.4, lower against v1.4 in all 18 by 2 to 16 points. |
 
 Rows 4 to 8 are one pilot run on 2026-12-09; its scripts and shortlist are kept in
 `.claude/scenario-mining-pilot/`. Thresholds and rollout counts were set once and not
@@ -203,22 +206,20 @@ tuned. The yield figures could be out by a factor of 1.5.
 
 What has to change before launch, in the order it is needed:
 
-1. **Seats (R5).** Scenario and bot games seat the learner as p1 only (`train_loop`),
-   and every scenario's scripted seat is v1.3 (`Scenario.engine_profile`). Both seats
-   and a per-episode bot are needed.
-2. **The constructed set (R2, R5).** The envelope was measured on combat bots only and
-   deals every seat an Island; it is re-measured on games of all seven bots. Built
-   starts carry the game log of the skeleton game; the log is cleared.
-3. **The original seven.** `known_threat`, `known_threat_random`, `board_presence`,
+1. **The constructed set (R2).** The envelope was measured on combat bots only and
+   deals every seat an Island; it is re-measured on games of all seven bots, and the
+   set's bot list is reviewed then. Built starts carry the game log of the skeleton
+   game; the log is cleared.
+2. **The original seven.** `known_threat`, `known_threat_random`, `board_presence`,
    `survive_lethal` and `survive_lethal_single` are removed. `deckout` is replaced by
    `islandless_control`, and `survive_lethal_vision` by the Vision Charm variant of
    `lethal_on_board`.
-4. **Mining (section 5).** The pilot's scripts become code in the repository with tests:
+3. **Mining (section 5).** The pilot's scripts become code in the repository with tests:
    record, grade, select, confirm, and the re-deal of R3 at reset.
-5. **`harvest` and the schedule (sections 6 and 7),** with the held-out fifth of R8 in
+4. **`harvest` and the schedule (sections 6 and 7),** with the held-out fifth of R8 in
    telemetry.
-6. **The speed-up test,** on the training PC with a pool mined there in under an hour,
+5. **The speed-up test,** on the training PC with a pool mined there in under an hour,
    started by the owner. The shares in section 7 are set from its result.
-7. **The full mining run** on the rented machine, then `islandless_control`,
+6. **The full mining run** on the rented machine, then `islandless_control`,
    `island_choice` and `teacher_spots` from its pools.
-8. **The limits of section 8** entered in the DESIGN.md register.
+7. **The limits of section 8** entered in the DESIGN.md register.

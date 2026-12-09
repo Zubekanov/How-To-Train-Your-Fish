@@ -6,7 +6,7 @@ Each scenario is a skeleton predicate (which priority configuration to borrow fr
 the pool: p1's main phase, p2's main phase with p1 holding priority, or p2's main
 with a p2 spell on the stack) + a turn bucket + a few `Overrides` on the shared
 `envelope_sample`. Every one ends by the NATURAL game result — no proxy
-terminators — and the learner always plays p1 against the v1.3 engine seat.
+terminators — and the learner always plays p1 against the scripted seat (v1.4).
 
 Which gap each one aims at (Field Guide / Critic's Ledger, 2026-08-21):
   fish_war          the redeploy-and-answer attrition war; first blood lost 63%
@@ -87,7 +87,7 @@ class Constructed(Scenario):
     `skeleton`, `buckets` and implement `overrides(rng)`; `last` keeps the sampled
     parameters of the most recent manufacture (tests / plausibility audit)."""
     engine_seat = "p2"
-    engine_profiles = ("heuristic_1_3", "heuristic_1_4")
+    engine_profiles = ("heuristic_1_4",)
     skeleton = staticmethod(p1_main)
     buckets: tuple = ("11-16",)
     last: dict | None = None

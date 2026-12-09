@@ -287,10 +287,10 @@ Win-rates are tracked as an EMA over decided games (`wr_ema=0.1`, prior 0.5).
 | `heuristic` (v1.0) | **the eval anchor**, held fixed for run-long comparability |
 | `heuristic_1_1` | stronger testbench line — pool and panel yardstick |
 | `heuristic_1_2` | testbench line frozen at release, plays deckout — pool and panel yardstick |
-| `heuristic_1_3` | testbench mainline (evaluator off) — pool and panel yardstick, and the scripted seat of every scenario |
+| `heuristic_1_3` | testbench mainline (evaluator off) — pool and panel yardstick, and the scripted seat of the seven original scenarios |
 | `heuristic_1_3_1` | islandless: never plays an Island, wins by decking — pool and panel yardstick |
 | `heuristic_1_3_2` | v1.3.1, which also plays its Islands once they cannot let opposing fish win: against an opponent seen discarding an Island, or with four to eight library cards left. Once both players control an Island it plays combat until the last eight draws (v1.4's game above twenty library cards, v1.3's below) — pool and panel yardstick |
-| `heuristic_1_4` | v1.3 with decision trees distilled from v3's best.pt, and v1.3.1-style control against an islandless opponent — pool and panel yardstick |
+| `heuristic_1_4` | v1.3 with decision trees distilled from v3's best.pt, and v1.3.1-style control against an islandless opponent — pool and panel yardstick, and the scripted seat of the constructed scenarios |
 
 Every engine profile (`engine._HEURISTIC_PROFILES`) is a league anchor: `pfsp.HEURISTIC_KINDS`
 is that tuple, and the training report, the eval panel, the dashboard and the log parser take
@@ -455,6 +455,13 @@ supplies no pressure; only the v1.3 seat punishes the telegraph. `deckout_stack`
 committed to the stack at a small library (52/140 of its deckout kills), so the stack-timing
 skill is trained by natural punishment. (`opening_race` verdict at 122.7k: worked — losses
 decided before v reached 0.5 fell 16.9% → 3.6% of losses.)
+
+The scripted seat's bot is a property of the scenario (`Scenario.engine_profiles`) and is
+drawn per episode when there is more than one: the episode's first random draw decides
+self-play or scripted and, if scripted, which bot, so the constructed board for a seed does
+not depend on either and the trainer recomputes both from the game seed. The constructed
+scenarios face v1.4. Scripted games are counted by bot in `scenario_bot_wr_win` and on the
+`[scenario]` line.
 
 **Scenario win-rates are a curriculum signal, never a success metric** (`config.py:90-91`). Judge
 progress on the full-game vs-heuristic eval only.
@@ -776,6 +783,8 @@ win-rates from a blocking panel.**
 
 - `scenario_mix` — `{name: share}`, same denominator.
 - `scenario_wr` — `{name: PFSP EMA}`. **Curriculum difficulty, not skill.**
+- `scenario_bot_wr_win` - `{name: {bot: [wins, decided games]}}`, scripted scenario games
+  this window by the bot faced.
 - `league_wr` — `{name: EMA}` for scripted anchors with games > 0: the sampler's difficulty
   signal (alpha 0.1, about a 10-game memory).
 - `league_wr_win` — `{name: [wins, decided games]}` for every league member played this

@@ -466,8 +466,8 @@ def test_manufactured_states_are_scrubbed(scn_cls):
 # ── registry / weighted sampling ─────────────────────────────────────────────
 def test_every_scenario_seats_league_bots():
     """Every scenario hands p2 to one of its `engine_profiles`, each a league bot;
-    the constructed set rotates v1.3 and v1.4. A typo'd profile must raise, not
-    silently mean v1.0 (the engine's fallback)."""
+    the constructed set faces v1.4. A typo'd profile must raise, not silently mean
+    v1.0 (the engine's fallback), and a scripted seat with no bot is refused."""
     import pytest
 
     from fishrl.forgetful_fish.engine import _HEURISTIC_PROFILES
@@ -481,7 +481,13 @@ def test_every_scenario_seats_league_bots():
         assert scn.engine_seat == "p2" and bots, name
         assert len(set(bots)) == len(bots) and set(bots) <= set(_HEURISTIC_PROFILES), name
     for cls in CONSTRUCTED:
-        assert cls.engine_profiles == ("heuristic_1_3", "heuristic_1_4"), cls.name
+        assert cls.engine_profiles == ("heuristic_1_4",), cls.name
+
+    class NoBot(CONSTRUCTED[0]):
+        engine_profiles = ()
+
+    with pytest.raises(ValueError):
+        NoBot()
     g = _small(KnownThreatScenario).sample(np.random.default_rng(0))
     with pytest.raises(ValueError):
         make_engine_heuristic(g, "p2", "heuristic_9_9")

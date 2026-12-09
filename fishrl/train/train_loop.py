@@ -1063,10 +1063,12 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             # seats the learner, p1 winning measures how lopsided the
                             # constructed position is, not how well it is played.
                             league.update(member, won == "p1")
-                            bot = episode_profile(lseat, get_scenario(member.name).engine_profiles)
-                            sb = scen_bot.setdefault(member.name, {}).setdefault(bot, [0, 0])
-                            sb[0] += won == "p1"
-                            sb[1] += 1
+                            scn = get_scenario(member.name)
+                            if scn.engine_seat is not None:
+                                bot = episode_profile(lseat, scn.engine_profiles)
+                                sb = scen_bot.setdefault(member.name, {}).setdefault(bot, [0, 0])
+                                sb[0] += won == "p1"
+                                sb[1] += 1
                         sw = scen_win.setdefault(member.name, [0, 0])
                         sw[0] += won == "p1"
                         sw[1] += 1

@@ -55,7 +55,10 @@ def test_scripted_scenario_games_are_counted_by_bot(tmp_path):
     from fishrl.train import stats as stats_io
     from fishrl.train.scenarios.constructed import FishWar
 
-    scn = _small_pool("fish_war", FishWar)
+    class TwoBots(FishWar):
+        engine_profiles = ("heuristic_1_3", "heuristic_1_4")
+
+    scn = _small_pool("fish_war", TwoBots)
     cfg = Config(iters=3, games_per_iter=8, warmup_games=2, warmup_epochs=1,
                  max_decisions=1500, report_winrate_games=0, report_every_seconds=1e9,
                  pool_frac=1.0, pfsp_anchors=(), league_size=0,

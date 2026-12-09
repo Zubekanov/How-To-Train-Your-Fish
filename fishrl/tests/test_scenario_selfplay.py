@@ -16,6 +16,10 @@ from fishrl.train.scenarios.base import scripted_profile
 from fishrl.train.scenarios.constructed import FishWar
 
 
+class TwoBots(FishWar):
+    engine_profiles = ("heuristic_1_3", "heuristic_1_4")
+
+
 @pytest.fixture(autouse=True)
 def _reset():
     yield
@@ -71,7 +75,7 @@ def test_scripted_profile_splits_the_scripted_share_evenly():
 
 
 def test_bot_is_drawn_per_episode_and_recomputable_from_seed():
-    scn = FishWar(); scn.pool_n = 6
+    scn = TwoBots(); scn.pool_n = 6
     set_scenario_selfplay(0.5)
     faced = []
     for seed in range(80):
@@ -85,10 +89,8 @@ def test_bot_is_drawn_per_episode_and_recomputable_from_seed():
 
 
 def test_board_does_not_depend_on_the_bot_list():
-    class OneBot(FishWar):
-        engine_profiles = ("heuristic_1_3",)
-
-    two, one = FishWar(), OneBot()
+    two, one = TwoBots(), FishWar()
+    assert len(one.engine_profiles) == 1
     two.pool_n = one.pool_n = 6
     for seed in range(6):
         assert (_board_key(two.sample(np.random.default_rng(seed)))

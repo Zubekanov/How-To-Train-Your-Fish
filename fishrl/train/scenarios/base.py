@@ -107,6 +107,8 @@ class Scenario:
     engine_profiles: tuple = ("heuristic_1_3",)
 
     def __init__(self):
+        if self.engine_seat is not None and not self.engine_profiles:
+            raise ValueError(f"scenario {self.name!r}: a scripted seat needs a bot in engine_profiles")
         self._pool = None
         self._pool_games = 0
 

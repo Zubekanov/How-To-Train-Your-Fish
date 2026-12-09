@@ -154,7 +154,7 @@ class Config:
     # rest. 1.0 restores the old behaviour.
     scenario_boost: float = 3.0
     # Probability that a scenario game rolls SELF-PLAY: both seats the current
-    # policy (both seats' transitions train) instead of the v1.3 engine seat.
+    # policy (both seats' transitions train) instead of the scripted seat.
     # 2026-08-27: at ~0.64-0.70 vs the script, scenario reps risk
     # training script-exploits and only ever teach the responder side. Kept a
     # MIX (never 1.0) — the scripted seat is the curriculum's only external

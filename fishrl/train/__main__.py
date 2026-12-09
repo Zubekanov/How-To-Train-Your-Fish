@@ -96,7 +96,7 @@ def main():
                          "deckout=0.5 to stop a floored scenario from soaking the pool")
     ap.add_argument("--scenario-selfplay", type=float, default=Config.scenario_selfplay_frac,
                     help="probability a scenario game plays BOTH seats with the current "
-                         "policy instead of the v1.3 engine seat (both seats' transitions "
+                         "policy instead of the scripted seat (both seats' transitions "
                          "train; keep <1 — the script seat is the curriculum's external "
                          "pressure). Runtime knob, resume-tunable.")
     ap.add_argument("--scenario-boost", type=float, default=Config.scenario_boost,

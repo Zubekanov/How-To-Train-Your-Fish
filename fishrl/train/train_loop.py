@@ -210,7 +210,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
     from fishrl.eval.metrics import (calib_from_sums, critic_metrics, jump_from_sums,
                                      panel_winrates)
     from fishrl.train.warmup import warmup
-    from fishrl.train.scenarios import selfplay_mode, set_scenario_selfplay
+    from fishrl.train.scenarios import (episode_profile, get_scenario, selfplay_mode,
+                                        set_scenario_selfplay)
     set_scenario_selfplay(cfg.scenario_selfplay_frac)
     m = models or build_models(cfg)
     opt_actor, opt_critic = make_optimizers(m.actor, m.critic, cfg)
@@ -248,6 +249,9 @@ def train(cfg: Config, models: Models | None = None, log=print,
     # sampler signal masquerading as a winrate. The EMA stays the sampler's input
     # (stats scenario_wr); the printed table and scenario_wr_win are true window rates.
     scen_win: dict = {}
+    # Scripted scenario games by the bot faced: {scenario: {profile: [learner wins,
+    # decided games]}} this window (stats scenario_bot_wr_win).
+    scen_bot: dict = {}
     # The same per league member (anchors and past selves): [learner wins, decided
     # games] this window, for the [league] wr table and league_wr_win.
     league_win: dict = {}
@@ -257,7 +261,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
     GW_KEYS = ("games", "trunc", "draw",
                "mirror_dec", "mirror_p1", "scen_games", "scen_T",
                # scenario games split by seat mode (scenario_selfplay_frac):
-               # decided games / p1 wins, self-play seats vs the v1.3 engine seat
+               # decided games / p1 wins, self-play seats vs the scripted seat
                "scen_self_g", "scen_self_w", "scen_scr_g", "scen_scr_w",
                # full-population game telemetry (2026-08-29): on-the-play winrate
                # over decided MIRROR games (first_player from the game meta -- the
@@ -383,7 +387,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             "acc": acc, "acc_n": acc_n, "win_iters": win_iters, "win_T": win_T,
             "win_elapsed": total_elapsed() - win_start_elapsed,
             "calib_turn": calib_turn, "calib_bucket": calib_bucket, "jwin": jwin,
-            "scen_win": scen_win, "league_win": league_win, "gwin": gwin,
+            "scen_win": scen_win, "scen_bot": scen_bot, "league_win": league_win, "gwin": gwin,
             "opp_mix": opp_mix, "awin": awin,
             "scen_mix": scen_mix})
 
@@ -399,6 +403,8 @@ def train(cfg: Config, models: Models | None = None, log=print,
             calib_bucket[k][:] = v
         scen_win.clear()
         scen_win.update(w["scen_win"])
+        scen_bot.clear()
+        scen_bot.update(w.get("scen_bot", {}))
         league_win.clear()
         league_win.update(w.get("league_win", {}))
         scen_mix.clear()
@@ -424,6 +430,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
             gwin[k] = 0.0
         scen_mix.clear()
         scen_win.clear()
+        scen_bot.clear()
         league_win.clear()
         jwin["n"] = 0
         jwin["sum"] = 0.0
@@ -628,7 +635,7 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 "scenario_mix": {k: v / grand_total for k, v in sorted(scen_mix.items())},
                 # scenario seat-mode split (sparse: only when scenario games ran).
                 # wr_self = advantage-conversion in policy-vs-policy scenario games;
-                # wr_script = vs the v1.3 engine seat (the legacy scenario_wr sense).
+                # wr_script = vs the scripted seat, whichever bot the episode drew.
                 **({"scenario_selfplay": {
                         "frac": gwin["scen_self_g"] / max(gwin["scen_self_g"] + gwin["scen_scr_g"], 1),
                         "n_self": int(gwin["scen_self_g"]),
@@ -643,6 +650,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                 # sample companion (2026-08-29); this is what the [scenario] wr table
                 # prints now.
                 "scenario_wr_win": {k: list(v) for k, v in sorted(scen_win.items())},
+                # Scripted games only, split by the bot the episode drew:
+                # {scenario: {profile: [learner wins, decided games]}}.
+                "scenario_bot_wr_win": {k: {b: list(v) for b, v in sorted(d.items())}
+                                        for k, d in sorted(scen_bot.items())},
                 # Same for the scripted league anchors, keyed by profile name —
                 # mirrors the [league] line's wr table. Matters most for the
                 # versioned heuristics (heuristic_1_1 and later), which have
@@ -710,14 +721,23 @@ def train(cfg: Config, models: Models | None = None, log=print,
                                                    key=lambda kv: kv[1][0] / kv[1][1])
                            if g)
             # per-seat-mode split (scenario_selfplay_frac): self-play wr = the
-            # constructed seat's advantage-conversion rate, script wr = vs v1.3
+            # constructed seat's advantage-conversion rate, script wr = vs the
+            # scripted seat, then the same by bot
             sg, ssg = int(gwin["scen_self_g"]), int(gwin["scen_scr_g"])
             mode_str = ""
             if sg or ssg:
                 w_self = gwin["scen_self_w"] / sg if sg else nan
                 w_scr = gwin["scen_scr_w"] / ssg if ssg else nan
+                by_bot: dict = {}
+                for d in scen_bot.values():
+                    for b, (w, g) in d.items():
+                        bw = by_bot.setdefault(b, [0, 0])
+                        bw[0] += w
+                        bw[1] += g
+                bots = "".join(f" {log_token(b)}={w / g:.2f}({g})"
+                               for b, (w, g) in sorted(by_bot.items()) if g)
                 mode_str = (f" | selfplay {sg / max(sg + ssg, 1):.2f} "
-                            f"wr self={w_self:.2f}({sg}) script={w_scr:.2f}({ssg})")
+                            f"wr self={w_self:.2f}({sg}) script={w_scr:.2f}({ssg})" + bots)
             log(f"[scenario it={done}] games={scen_total} ({counts}) | wr {wrs}" + mode_str)
         _reset_window()
         last_report = time.perf_counter()
@@ -1043,6 +1063,10 @@ def train(cfg: Config, models: Models | None = None, log=print,
                             # seats the learner, p1 winning measures how lopsided the
                             # constructed position is, not how well it is played.
                             league.update(member, won == "p1")
+                            bot = episode_profile(lseat, get_scenario(member.name).engine_profiles)
+                            sb = scen_bot.setdefault(member.name, {}).setdefault(bot, [0, 0])
+                            sb[0] += won == "p1"
+                            sb[1] += 1
                         sw = scen_win.setdefault(member.name, [0, 0])
                         sw[0] += won == "p1"
                         sw[1] += 1

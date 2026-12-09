@@ -87,6 +87,7 @@ class Constructed(Scenario):
     `skeleton`, `buckets` and implement `overrides(rng)`; `last` keeps the sampled
     parameters of the most recent manufacture (tests / plausibility audit)."""
     engine_seat = "p2"
+    engine_profiles = ("heuristic_1_3", "heuristic_1_4")
     skeleton = staticmethod(p1_main)
     buckets: tuple = ("11-16",)
     last: dict | None = None

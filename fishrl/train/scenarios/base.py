@@ -70,6 +70,25 @@ def selfplay_mode(seed, frac: float | None = None) -> bool:
     return bool(np.random.default_rng(seed).random() < f)
 
 
+def scripted_profile(roll: float, frac: float, profiles):
+    """The bot a scripted episode faces, or None when the episode rolled self-play.
+    `roll` is the episode's first draw: below `frac` the game is self-play, and the
+    rest of the unit interval is split evenly over `profiles`. One draw decides
+    both, so the constructed board for a seed is the same whatever the mode or bot."""
+    if roll < frac:
+        return None
+    i = int((roll - frac) / (1.0 - frac) * len(profiles))
+    return profiles[min(i, len(profiles) - 1)]
+
+
+def episode_profile(seed, profiles, frac: float | None = None):
+    """Recompute the bot a scenario game at `seed` faced (trainer-side telemetry);
+    None for a self-play game."""
+    import numpy as np
+    f = _SELFPLAY_FRAC if frac is None else frac
+    return scripted_profile(float(np.random.default_rng(seed).random()), f, profiles)
+
+
 class Scenario:
     name = "base"
     # Pool build budget. These are COMPLETE manufactures, so the pool only supplies a
@@ -83,11 +102,9 @@ class Scenario:
     # Seat handed to the engine's heuristic AI after `_manufacture` (None: both
     # seats stay learner-controlled — the base self-play contract).
     engine_seat: str | None = None
-    # Which vendored heuristic drives that seat. v1.3 (the current testbench
-    # mainline) since 2026-08-06; v1.2 from 2026-07-10, v1.0 before that. Each
-    # upgrade steps scenario_wr DOWN (stronger opponent), not a regression in
-    # the agent — read trends per era.
-    engine_profile: str = "heuristic_1_3"
+    # The league bots that seat rotates through: each scripted episode faces one
+    # of them, drawn evenly (`scripted_profile`).
+    engine_profiles: tuple = ("heuristic_1_3",)
 
     def __init__(self):
         self._pool = None
@@ -122,16 +139,17 @@ class Scenario:
     def sample(self, rng):
         """A fresh (deep-copied, independently mutable) start-state from the pool:
         transient per-turn scalars cleared, `_manufacture`d, engine PRNG reseeded,
-        with `engine_seat` (if any) handed to the heuristic AI — unless this
+        with `engine_seat` (if any) handed to this episode's bot — unless the
         episode rolls self-play (see the module-level _SELFPLAY_FRAC block)."""
-        selfplay = bool(rng.random() < _SELFPLAY_FRAC)   # FIRST draw (see selfplay_mode)
+        roll = float(rng.random())                       # FIRST draw (see selfplay_mode)
+        profile = scripted_profile(roll, _SELFPLAY_FRAC, self.engine_profiles)
         self.ensure_pool()
         g = copy.deepcopy(self._pool[int(rng.integers(len(self._pool)))])
         self._reset_transient(g)           # clear per-turn scalars the manufacture won't rebuild
         self._manufacture(g, rng)          # rebuild the board (consumes `rng` — unchanged behavior)
         self._reseed_engine_rng(g, rng)    # after the board, so a fixed seed still builds it byte-identically
-        if self.engine_seat is not None and not selfplay:
-            make_engine_heuristic(g, self.engine_seat, self.engine_profile)
+        if self.engine_seat is not None and profile is not None:
+            make_engine_heuristic(g, self.engine_seat, profile)
         for pid in g.players:              # the leak this guards against must stay closed
             assert not g.players[pid].land_played_this_turn and not g.players[pid].mana_pool, \
                 f"scenario {self.name!r}: transient base-game state leaked past the manufacture ({pid})"

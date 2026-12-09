@@ -1,16 +1,18 @@
 """Config.scenario_selfplay_frac (2026-08-27): scenario games roll self-play —
 both seats the current policy — with probability frac, instead of handing p2 to
-the v1.3 engine seat. The roll is the episode rng's FIRST draw, so the
-constructed board is seed-identical across modes and the trainer can recompute
-the mode from the game seed alone (selfplay_mode)."""
+one of the scenario's bots. The roll is the episode rng's FIRST draw and also picks
+the bot, so the constructed board is seed-identical across modes and bots and the
+trainer can recompute both from the game seed alone (selfplay_mode,
+episode_profile)."""
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
 from fishrl.spaces import action_space as A
-from fishrl.train.scenarios import (ScenarioEnv, get_scenario, scenario_selfplay,
-                                    selfplay_mode, set_scenario_selfplay)
+from fishrl.train.scenarios import (ScenarioEnv, episode_profile, get_scenario,
+                                    scenario_selfplay, selfplay_mode, set_scenario_selfplay)
+from fishrl.train.scenarios.base import scripted_profile
 from fishrl.train.scenarios.constructed import FishWar
 
 
@@ -31,7 +33,7 @@ def test_roll_controls_engine_seat_and_board_is_mode_invariant():
     scn = FishWar(); scn.pool_n = 6
     set_scenario_selfplay(0.0)
     g_script = scn.sample(np.random.default_rng(7))
-    assert g_script.players["p2"].is_ai and g_script.players["p2"].ai_profile == "heuristic_1_3"
+    assert g_script.players["p2"].is_ai and g_script.players["p2"].ai_profile in scn.engine_profiles
     assert not g_script.players["p1"].is_ai
     set_scenario_selfplay(1.0)
     g_self = scn.sample(np.random.default_rng(7))
@@ -52,6 +54,45 @@ def test_mode_recomputable_from_seed():
     assert 5 < hits < 35                       # ~half at frac=0.5
     assert scenario_selfplay() == 0.5
     assert selfplay_mode(3, frac=0.0) is False and selfplay_mode(3, frac=1.0) is True
+
+
+def test_scripted_profile_splits_the_scripted_share_evenly():
+    bots = ("a", "b", "c")
+    assert scripted_profile(0.0, 0.0, bots) == "a" and scripted_profile(0.999999, 0.0, bots) == "c"
+    assert scripted_profile(0.39, 0.4, bots) is None           # below frac: self-play
+    assert scripted_profile(0.4, 0.4, bots) == "a"             # the scripted share starts at frac
+    assert scripted_profile(0.61, 0.4, bots) == "b" and scripted_profile(0.81, 0.4, bots) == "c"
+    assert all(scripted_profile(r, 1.0, bots) is None for r in (0.0, 0.5, 0.999999))
+    rolls = np.random.default_rng(0).random(30_000)
+    got = [scripted_profile(float(r), 0.6, bots) for r in rolls]
+    assert abs(got.count(None) / len(got) - 0.6) < 0.01
+    for b in bots:                                             # 0.4 / 3 each
+        assert abs(got.count(b) / len(got) - 0.4 / 3) < 0.01, b
+
+
+def test_bot_is_drawn_per_episode_and_recomputable_from_seed():
+    scn = FishWar(); scn.pool_n = 6
+    set_scenario_selfplay(0.5)
+    faced = []
+    for seed in range(80):
+        g = scn.sample(np.random.default_rng(seed))
+        bot = g.players["p2"].ai_profile if g.players["p2"].is_ai else None
+        assert bot == episode_profile(seed, scn.engine_profiles), seed
+        assert (bot is None) == selfplay_mode(seed), seed
+        faced.append(bot)
+    for b in scn.engine_profiles:
+        assert faced.count(b) >= 8, (b, faced.count(b))        # ~20 each of 80
+
+
+def test_board_does_not_depend_on_the_bot_list():
+    class OneBot(FishWar):
+        engine_profiles = ("heuristic_1_3",)
+
+    two, one = FishWar(), OneBot()
+    two.pool_n = one.pool_n = 6
+    for seed in range(6):
+        assert (_board_key(two.sample(np.random.default_rng(seed)))
+                == _board_key(one.sample(np.random.default_rng(seed)))), seed
 
 
 def test_selfplay_scenario_surfaces_both_seats():
@@ -91,7 +132,8 @@ def test_registered_scenarios_keep_engine_seat_default():
     set_scenario_selfplay(0.0)
     scn = get_scenario("response_window")
     g = scn.sample(np.random.default_rng(3))
-    assert g.players["p2"].is_ai and g.players["p2"].ai_profile == "heuristic_1_3"
+    assert g.players["p2"].is_ai
+    assert g.players["p2"].ai_profile == episode_profile(3, scn.engine_profiles)
 
 
 def test_terminator_grades_only_the_scripted_matchup():

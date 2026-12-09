@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from fishrl.forgetful_fish import engine as E
-from fishrl.train.scenarios import ScenarioEnv
+from fishrl.train.scenarios import ScenarioEnv, episode_profile
 from fishrl.train.scenarios.constructed import (CONSTRUCTED, DeckoutShort, FishWar, RemovalInHand,
                                                 ResponseWindow, ResponseWindowBend, UndoingCall)
 from fishrl.train.scenarios.envelope import ENVELOPE, LIFE_LEVELS, REMOVAL, UNDOING
@@ -59,7 +59,8 @@ def test_constructed_scenario_resets_legally_and_ends_naturally(cls):
         g = env.g
         assert env.agent_selection == "p1"
         assert int(env.observe("p1")["action_mask"].sum()) > 0, "p1 must have a legal move"
-        assert g.players["p2"].is_ai and g.players["p2"].ai_profile == "heuristic_1_3"
+        assert g.players["p2"].is_ai
+        assert g.players["p2"].ai_profile == episode_profile(seed, scn.engine_profiles)
         assert scn.terminator(env) is None                       # natural result only
         for s in ("p1", "p2"):
             assert g.players[s].life in LIFE_LEVELS
@@ -78,6 +79,21 @@ def test_constructed_scenario_resets_legally_and_ends_naturally(cls):
         _rollout(env, seed)
         assert env.g.result.get("status") in ("p1_wins", "p2_wins"), "must reach the engine's own result"
         assert env.winner == env.g.result.get("winner")
+
+
+@pytest.mark.parametrize("cls", CONSTRUCTED, ids=[c.name for c in CONSTRUCTED])
+def test_constructed_scenario_plays_out_against_each_of_its_bots(cls):
+    for profile in cls.engine_profiles:
+        class OneBot(cls):
+            engine_profiles = (profile,)
+
+        scn = OneBot(); scn.pool_n = 6; scn.pool_max_games = 400
+        env = ScenarioEnv(scn, max_decisions=2000)
+        for seed in range(2):
+            env.reset(seed=seed)
+            assert env.g.players["p2"].ai_profile == profile
+            _rollout(env, seed)
+            assert env.g.result.get("status") in ("p1_wins", "p2_wins"), (cls.name, profile)
 
 
 def test_overrides_are_honoured():

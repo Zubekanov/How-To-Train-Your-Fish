@@ -464,20 +464,24 @@ def test_manufactured_states_are_scrubbed(scn_cls):
 
 
 # ── registry / weighted sampling ─────────────────────────────────────────────
-def test_every_scenario_seats_the_v12_heuristic():
-    """Since 2026-07-10 every engine-driven scenario seat runs the CURRENT
-    testbench heuristic (v1.3, upgraded from v1.2, from v1.0) -- scenario_wr
-    trends step DOWN at each upgrade (stronger opponent), they don't regress.
-    A typo'd profile must raise, not silently mean v1.0 (the engine's
-    fallback)."""
+def test_every_scenario_seats_league_bots():
+    """Every scenario hands p2 to one of its `engine_profiles`, each a league bot;
+    the constructed set rotates v1.3 and v1.4. A typo'd profile must raise, not
+    silently mean v1.0 (the engine's fallback)."""
     import pytest
 
+    from fishrl.forgetful_fish.engine import _HEURISTIC_PROFILES
     from fishrl.train.scenarios import get_scenario, scenario_names
+    from fishrl.train.scenarios.constructed import CONSTRUCTED
     from fishrl.train.scenarios.surgery import make_engine_heuristic
 
     for name in scenario_names():                    # class contract; no pool build
         scn = get_scenario(name)
-        assert scn.engine_seat == "p2" and scn.engine_profile == "heuristic_1_3", name
+        bots = scn.engine_profiles
+        assert scn.engine_seat == "p2" and bots, name
+        assert len(set(bots)) == len(bots) and set(bots) <= set(_HEURISTIC_PROFILES), name
+    for cls in CONSTRUCTED:
+        assert cls.engine_profiles == ("heuristic_1_3", "heuristic_1_4"), cls.name
     g = _small(KnownThreatScenario).sample(np.random.default_rng(0))
     with pytest.raises(ValueError):
         make_engine_heuristic(g, "p2", "heuristic_9_9")
